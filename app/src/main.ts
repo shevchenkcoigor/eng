@@ -103,6 +103,7 @@ function setTalking(value: boolean): void {
   talking = value;
   $("talk-toggle").textContent = value ? "⏹ Остановить" : "🎙 Начать разговор";
   $<HTMLButtonElement>("suggest").disabled = value;
+  $("interview").hidden = value;
 }
 
 function onTalk(event: TalkEvent): void {
@@ -125,8 +126,19 @@ function onTalk(event: TalkEvent): void {
   $("chat").scrollTop = $("chat").scrollHeight;
 }
 
-$("talk-toggle").onclick = async () => {
-  $("talk-toggle").blur();
+const level = $<HTMLSelectElement>("level");
+const correction = $<HTMLSelectElement>("correction");
+const about = $<HTMLTextAreaElement>("about");
+const useCards = $<HTMLInputElement>("use-cards");
+
+for (const field of [level, correction, about]) {
+  field.value = localStorage.getItem(field.id) ?? field.value;
+  field.oninput = () => localStorage.setItem(field.id, field.value);
+}
+useCards.checked = localStorage.getItem(useCards.id) !== "false";
+useCards.onchange = () => localStorage.setItem(useCards.id, String(useCards.checked));
+
+async function toggleTalk(interview: boolean): Promise<void> {
   try {
     if (talking) {
       await invoke("stop_talk");
@@ -140,12 +152,16 @@ $("talk-toggle").onclick = async () => {
     $("error").textContent = "";
     setTalking(true);
     $("talk-status").textContent = "Идёт разговор. ИИ поздоровается первым.";
-    await invoke("start_talk", { events });
+    const profile = { level: level.value, about: about.value, correction: correction.value, cards: useCards.checked, interview };
+    await invoke("start_talk", { profile, events });
   } catch (error) {
     setTalking(false);
     fail(error);
   }
-};
+}
+
+$("talk-toggle").onclick = () => { $("talk-toggle").blur(); void toggleTalk(false); };
+$("interview").onclick = () => { $("interview").blur(); void toggleTalk(true); };
 
 interface Suggestion { front: string; back: string; context: string }
 let suggestions: Suggestion[] = [];

@@ -5,9 +5,11 @@ use tauri::{AppHandle, Manager, ipc::Channel};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::audio::Audio;
-use crate::gemini::{self, Output};
+use crate::gemini::{self, Output, Profile};
 use crate::{App, lock};
 
+/// How many due cards one conversation practises.
+const CARDS_PER_TALK: usize = 5;
 /// Roughly 6 s of microphone audio may wait for the network.
 const MIC_QUEUE: usize = 100;
 
@@ -24,8 +26,13 @@ pub enum TalkEvent {
     },
 }
 
-pub async fn run(handle: AppHandle, stop: oneshot::Receiver<()>, events: Channel<TalkEvent>) {
-    let error = converse(&handle, stop, &events)
+pub async fn run(
+    handle: AppHandle,
+    profile: Profile,
+    stop: oneshot::Receiver<()>,
+    events: Channel<TalkEvent>,
+) {
+    let error = converse(&handle, &profile, stop, &events)
         .await
         .err()
         .map(|e| format!("{e:#}"));
@@ -35,16 +42,23 @@ pub async fn run(handle: AppHandle, stop: oneshot::Receiver<()>, events: Channel
 
 async fn converse(
     handle: &AppHandle,
+    profile: &Profile,
     stop: oneshot::Receiver<()>,
     events: &Channel<TalkEvent>,
 ) -> anyhow::Result<()> {
     let app = handle.state::<App>();
     let key = gemini::api_key(&app.root)?;
+    let phrases = if profile.cards {
+        lock(&app.db).due_phrases(CARDS_PER_TALK)?
+    } else {
+        Vec::new()
+    };
+    let instruction = gemini::instruction(profile, &phrases);
     let (mic_tx, mic_rx) = mpsc::channel(MIC_QUEUE);
     let mut audio = Audio::start(mic_tx)?;
     let session = chrono::Utc::now().timestamp_millis();
     let mut save_error = None;
-    gemini::live(&key, mic_rx, stop, |output| match output {
+    gemini::live(&key, &instruction, mic_rx, stop, |output| match output {
         Output::Audio(speech) => audio.play(&speech),
         Output::Interrupted => audio.silence(),
         Output::Line { role, text, done } => {

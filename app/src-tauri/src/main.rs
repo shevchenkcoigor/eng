@@ -13,7 +13,7 @@ use tauri::{AppHandle, Manager, State, ipc::Channel, ipc::Response};
 use tokio::sync::oneshot;
 
 use db::{Db, Imported, Item, Queue};
-use gemini::Suggestion;
+use gemini::{Profile, Suggestion};
 use talk::TalkEvent;
 use tts::Tts;
 
@@ -94,6 +94,7 @@ async fn suggest(app: State<'_, App>) -> Result<Vec<Suggestion>, String> {
 fn start_talk(
     handle: AppHandle,
     app: State<'_, App>,
+    profile: Profile,
     events: Channel<TalkEvent>,
 ) -> Result<(), String> {
     let mut talk = lock(&app.talk);
@@ -102,7 +103,7 @@ fn start_talk(
     }
     let (stop_tx, stop_rx) = oneshot::channel();
     *talk = Some(stop_tx);
-    tauri::async_runtime::spawn(talk::run(handle, stop_rx, events));
+    tauri::async_runtime::spawn(talk::run(handle, profile, stop_rx, events));
     Ok(())
 }
 

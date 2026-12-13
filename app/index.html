@@ -12,6 +12,7 @@
         <button data-tab="talk">Разговор</button>
         <button data-tab="add">Добавить</button>
         <button data-tab="list">Карточки</button>
+        <button data-tab="settings">Настройки</button>
       </nav>
       <select id="voice">
         <option value="bf_emma">Emma (британский, ж)</option>
@@ -48,6 +49,7 @@
       <section id="talk" hidden>
         <p>Надень наушники, иначе модель услышит сама себя.</p>
         <button id="talk-toggle">🎙 Начать разговор</button>
+        <button id="interview">💼 Интервью</button>
         <button id="suggest">Разобрать разговор</button>
         <div id="chat"></div>
         <p id="talk-status"></p>
@@ -59,6 +61,22 @@
         <textarea id="lines" rows="10"></textarea>
         <button id="save">Добавить</button>
         <p id="saved"></p>
+      </section>
+      <section id="settings" hidden>
+        <p><label>Мой уровень
+          <select id="level"><option>A2</option><option>B1</option><option selected>B2</option><option>C1</option></select>
+        </label></p>
+        <p><label>Исправлять
+          <select id="correction">
+            <option value="now">сразу после реплики</option>
+            <option value="serious">только серьёзные ошибки</option>
+            <option value="end">в конце разговора</option>
+          </select>
+        </label></p>
+        <p><label><input type="checkbox" id="use-cards" checked /> Тренировать в разговоре карточки на сегодня</label></p>
+        <p><label for="about">О себе: работа, опыт, технологии, проекты, цели (можно по-русски)</label></p>
+        <textarea id="about" rows="5"></textarea>
+        <p>Настройки сохраняются сами и действуют со следующего разговора.</p>
       </section>
       <section id="list" hidden><ul id="items"></ul></section>
     </main>

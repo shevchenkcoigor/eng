@@ -171,11 +171,8 @@ impl Db {
         Ok(())
     }
 
-    /// Picks the next card: overdue reviews first, then new cards, then learning cards due soon.
-    pub fn queue(&self) -> Result<Queue> {
-        let now = Utc::now();
-        let items = self.items()?;
-        let total = items.len();
+    /// Cards to review now: overdue reviews first, then new cards, then learning cards due soon.
+    fn ready(&self, items: Vec<Item>, now: DateTime<Utc>) -> Result<Vec<(Item, Card)>> {
         let mut ready = Vec::new();
         for item in items {
             let card = self.state(&item.id)?;
@@ -193,9 +190,30 @@ impl Db {
         }
         // New cards keep the order in which they were added (the sort is stable).
         ready.sort_by_key(|(rank, due, ..)| (*rank, (*rank != 1).then_some(*due)));
+        Ok(ready
+            .into_iter()
+            .map(|(_, _, item, card)| (item, card))
+            .collect())
+    }
+
+    /// The English side of up to `limit` cards that are due.
+    pub fn due_phrases(&self, limit: usize) -> Result<Vec<String>> {
+        let ready = self.ready(self.items()?, Utc::now())?;
+        Ok(ready
+            .into_iter()
+            .take(limit)
+            .map(|(item, _)| item.back)
+            .collect())
+    }
+
+    pub fn queue(&self) -> Result<Queue> {
+        let now = Utc::now();
+        let items = self.items()?;
+        let total = items.len();
+        let ready = self.ready(items, now)?;
         let due = ready.len();
         let (card, intervals) = match ready.into_iter().next() {
-            Some((_, _, item, state)) => {
+            Some((item, state)) => {
                 let intervals = (1..=4)
                     .map(|r| {
                         Ok(human(

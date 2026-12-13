@@ -20,10 +20,75 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const TUTOR: &str = "You are a friendly English conversation partner for a learner of English. \
 You are heard through speakers, so answer in 1 to 3 short, natural spoken sentences and keep the \
 conversation going, usually ending with one short question. Listen closely to exactly what the \
-learner says. If they make a clear grammar mistake, first answer naturally, then add one short \
-correction: You could say, \"<corrected sentence>\". Correct at most one mistake per turn, the most \
-important one. Say nothing about mistakes if there are none. If the learner interrupts you, drop \
-what you were saying and respond to the new message.";
+learner says. If the learner interrupts you, drop what you were saying and respond to the new message.";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Correction {
+    /// After every turn that has a mistake.
+    Now,
+    /// Only mistakes that change or hide the meaning, and typical ones for the level.
+    Serious,
+    /// No interruptions; a summary when the learner wraps up.
+    End,
+}
+
+/// What the tutor is told about the learner.
+#[derive(Debug, Deserialize)]
+pub struct Profile {
+    level: String,
+    about: String,
+    correction: Correction,
+    /// Whether to practise the cards that are due.
+    pub cards: bool,
+    /// Run the conversation as a job interview.
+    interview: bool,
+}
+
+/// The system instruction for one conversation.
+pub fn instruction(profile: &Profile, phrases: &[String]) -> String {
+    let correction = match profile.correction {
+        Correction::Now => {
+            "If they make a clear grammar or word-choice mistake, first answer naturally, then add \
+one short correction: You could say, \"<corrected sentence>\". Correct at most one mistake per turn, \
+the most important one. Say nothing about mistakes if there are none."
+        }
+        Correction::Serious => {
+            "Correct only mistakes that change or hide the meaning or that a learner at this \
+level should no longer make: answer first, then say: You could say, \"<corrected sentence>\"."
+        }
+        Correction::End => {
+            "Do not correct mistakes during the conversation. When the learner says they want to \
+finish, briefly list their most important mistakes with the corrected sentences."
+        }
+    };
+    let mut text = format!(
+        "{TUTOR} {correction} The learner's level is CEFR {}: speak at that level and now and then use a \
+word or phrase slightly above it. Their native language is Russian, but speak English.",
+        profile.level
+    );
+    if profile.interview {
+        text += " This conversation is a mock job interview in business English and you are the \
+interviewer. Ask one question at a time about the learner's work experience, technical background, \
+the technologies they use and their personal projects, including technical questions such as \
+Python, C++ and software development when they fit that background. Ask follow-up questions about \
+the answers, as a real interviewer would. Stay in this role unless the learner asks to stop.";
+    }
+    if !profile.about.trim().is_empty() {
+        text += &format!(
+            " About the learner, their goals and interests: {}",
+            profile.about.trim()
+        );
+    }
+    if !phrases.is_empty() {
+        text += &format!(
+            " The learner is memorising these phrases: {}. Steer the conversation so that they have a \
+natural reason to say them, one at a time, without reading the list out.",
+            phrases.join("; ")
+        );
+    }
+    text
+}
 
 const EXTRACT: &str = "Below is a transcript of a spoken conversation between a learner of English \
 (a Russian speaker) and a tutor. Suggest at most 8 flashcards, fewer or none if there is little \
@@ -64,6 +129,7 @@ pub enum Output {
 /// Talks until `stop` fires. `mic` carries 16 kHz mono chunks.
 pub async fn live(
     key: &str,
+    instruction: &str,
     mut mic: mpsc::Receiver<Vec<i16>>,
     mut stop: oneshot::Receiver<()>,
     mut out: impl FnMut(Output),
@@ -78,7 +144,7 @@ pub async fn live(
     let setup = json!({"setup": {
         "model": LIVE_MODEL,
         "generationConfig": {"responseModalities": ["AUDIO"]},
-        "systemInstruction": {"parts": [{"text": TUTOR}]},
+        "systemInstruction": {"parts": [{"text": instruction}]},
         "inputAudioTranscription": {},
         "outputAudioTranscription": {},
     }});
@@ -123,7 +189,7 @@ pub async fn live(
                 if value.get("setupComplete").is_some() {
                     ready = true;
                     let greet = json!({"realtimeInput": {
-                        "text": "Greet me briefly and ask one easy question to start a conversation."}});
+                        "text": "Greet me briefly and ask your first question."}});
                     socket.send(Message::text(greet.to_string())).await?;
                     continue;
                 }
