@@ -1,0 +1,241 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+import "./style.css";
+
+interface Item { id: string; front: string; back: string; context: string }
+interface Queue { card: Item | null; intervals: string[]; due: number; total: number }
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const voice = $<HTMLSelectElement>("voice");
+const speed = $<HTMLSelectElement>("speed");
+const ratings = [...document.querySelectorAll<HTMLButtonElement>("#ratings button")];
+let current: Item | null = null;
+let audio: HTMLAudioElement | null = null;
+let busy = false;
+
+/** An example can be read aloud only if it has no Russian explanation in it. */
+const speakable = (text: string) => text !== "" && !/[а-яё]/i.test(text);
+
+const fail = (error: unknown) => { $("error").textContent = String(error); };
+
+async function say(phrase: string): Promise<void> {
+  try {
+    const wav = await invoke<ArrayBuffer>("speak", { phrase, voice: voice.value, speed: Number(speed.value) });
+    audio?.pause();
+    const url = URL.createObjectURL(new Blob([wav], { type: "audio/wav" }));
+    audio = new Audio(url);
+    audio.onended = () => URL.revokeObjectURL(url);
+    await audio.play();
+    $("error").textContent = "";
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function next(): Promise<void> {
+  const q = await invoke<Queue>("queue");
+  current = q.card;
+  $("count").textContent = `К повторению: ${q.due} из ${q.total}`;
+  $("front").textContent = current?.front ?? "На сейчас всё 🎉";
+  $("back").textContent = current?.back ?? "";
+  $("context").textContent = current?.context ?? "";
+  $("say-example").hidden = !speakable(current?.context ?? "");
+  $("answer").hidden = true;
+  $("ratings").hidden = true;
+  $("show").hidden = current === null;
+  ratings.forEach((b, i) => { b.querySelector("small")!.textContent = q.intervals[i] ?? ""; });
+}
+
+function show(): void {
+  if (!current || !$("answer").hidden) return;
+  $("answer").hidden = false;
+  $("ratings").hidden = false;
+  $("show").hidden = true;
+  void say(current.back);
+}
+
+async function rate(rating: number): Promise<void> {
+  if (!current || $("answer").hidden || busy) return;
+  busy = true;
+  try {
+    audio?.pause();
+    await invoke("rate", { id: current.id, rating });
+    await next();
+  } catch (error) {
+    fail(error);
+  } finally {
+    busy = false;
+  }
+}
+
+async function list(): Promise<void> {
+  const items = await invoke<Item[]>("items");
+  $("items").replaceChildren(...items.map((item) => {
+    const row = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = `${item.back} — ${item.front}`;
+    const play = document.createElement("button");
+    play.textContent = "🔊";
+    play.onclick = () => void say(item.back);
+    const remove = document.createElement("button");
+    remove.textContent = "✕";
+    // Two clicks instead of a dialog: the first one only arms the button.
+    remove.onclick = () => {
+      if (remove.textContent === "✕") {
+        remove.textContent = "удалить?";
+        setTimeout(() => { remove.textContent = "✕"; }, 3000);
+        return;
+      }
+      invoke("delete", { id: item.id }).then(list).catch(fail);
+    };
+    row.append(label, play, remove);
+    return row;
+  }));
+}
+
+type TalkEvent =
+  | { kind: "line"; role: "learner" | "tutor"; text: string; done: boolean }
+  | { kind: "end"; error: string | null };
+
+let talking = false;
+const open = new Map<string, HTMLElement>();
+
+function setTalking(value: boolean): void {
+  talking = value;
+  $("talk-toggle").textContent = value ? "⏹ Остановить" : "🎙 Начать разговор";
+  $<HTMLButtonElement>("suggest").disabled = value;
+}
+
+function onTalk(event: TalkEvent): void {
+  if (event.kind === "end") {
+    setTalking(false);
+    open.clear();
+    $("talk-status").textContent = "Разговор окончен";
+    if (event.error) fail(event.error);
+    return;
+  }
+  let line = open.get(event.role);
+  if (!line) {
+    line = document.createElement("p");
+    line.className = event.role;
+    open.set(event.role, line);
+    $("chat").append(line);
+  }
+  line.textContent = `${event.role === "learner" ? "Ты" : "ИИ"}: ${event.text}`;
+  if (event.done) open.delete(event.role);
+  $("chat").scrollTop = $("chat").scrollHeight;
+}
+
+$("talk-toggle").onclick = async () => {
+  $("talk-toggle").blur();
+  try {
+    if (talking) {
+      await invoke("stop_talk");
+      return;
+    }
+    const events = new Channel<TalkEvent>();
+    events.onmessage = onTalk;
+    $("chat").replaceChildren();
+    $("suggestions").replaceChildren();
+    $("accept").hidden = true;
+    $("error").textContent = "";
+    setTalking(true);
+    $("talk-status").textContent = "Идёт разговор. ИИ поздоровается первым.";
+    await invoke("start_talk", { events });
+  } catch (error) {
+    setTalking(false);
+    fail(error);
+  }
+};
+
+interface Suggestion { front: string; back: string; context: string }
+let suggestions: Suggestion[] = [];
+
+$<HTMLButtonElement>("suggest").onclick = async () => {
+  const button = $<HTMLButtonElement>("suggest");
+  button.disabled = true;
+  $("accept").hidden = true;
+  $("suggestions").replaceChildren();
+  $("talk-status").textContent = "Разбираю разговор…";
+  try {
+    suggestions = await invoke<Suggestion[]>("suggest");
+    $("suggestions").replaceChildren(...suggestions.map((s) => {
+      const row = document.createElement("li");
+      const label = document.createElement("label");
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.checked = true;
+      const info = document.createElement("span");
+      info.textContent = `${s.back} — ${s.front} (${s.context})`;
+      label.append(check, " ", info);
+      row.append(label);
+      return row;
+    }));
+    $("accept").hidden = suggestions.length === 0;
+    $("talk-status").textContent = suggestions.length ? "Сними галочки с лишних:" : "Новых карточек не нашлось";
+    $("error").textContent = "";
+  } catch (error) {
+    $("talk-status").textContent = "";
+    fail(error);
+  } finally {
+    button.disabled = talking;
+  }
+};
+
+$("accept").onclick = async () => {
+  const checks = [...document.querySelectorAll<HTMLInputElement>("#suggestions input")];
+  // ";" and line breaks separate fields and cards in the import format.
+  const clean = (text: string) => text.replace(/[;\n\r]+/g, ", ").replace(/^#/, "");
+  const lines = suggestions
+    .filter((_, i) => checks[i]?.checked)
+    .map((s) => [s.front, s.back, s.context].map(clean).join(";"))
+    .join("\n");
+  try {
+    const r = await invoke<{ added: number; updated: number }>("import", { lines });
+    $("talk-status").textContent = `Добавлено: ${r.added}, обновлено: ${r.updated}`;
+    $("suggestions").replaceChildren();
+    $("accept").hidden = true;
+  } catch (error) {
+    fail(error);
+  }
+};
+
+for (const tab of document.querySelectorAll<HTMLButtonElement>("nav button")) {
+  tab.onclick = () => {
+    tab.blur();
+    document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b === tab));
+    document.querySelectorAll<HTMLElement>("main section").forEach((s) => { s.hidden = s.id !== tab.dataset.tab; });
+    if (tab.dataset.tab === "review") next().catch(fail);
+    if (tab.dataset.tab === "list") list().catch(fail);
+  };
+}
+
+$("show").onclick = show;
+$("say").onclick = () => { if (current) void say(current.back); };
+$("say-example").onclick = () => { if (current) void say(current.context); };
+ratings.forEach((b) => { b.onclick = () => void rate(Number(b.dataset.rating)); });
+
+$("save").onclick = async () => {
+  const box = $<HTMLTextAreaElement>("lines");
+  try {
+    const r = await invoke<{ added: number; updated: number }>("import", { lines: box.value });
+    $("saved").textContent = `Добавлено: ${r.added}, обновлено: ${r.updated}`;
+    if (r.added + r.updated > 0) box.value = "";
+  } catch (error) {
+    fail(error);
+  }
+};
+
+for (const select of [voice, speed]) {
+  select.value = localStorage.getItem(select.id) ?? select.value;
+  select.onchange = () => { localStorage.setItem(select.id, select.value); select.blur(); };
+}
+
+document.addEventListener("keydown", (e) => {
+  if ($("review").hidden || e.metaKey || e.ctrlKey || e.repeat) return;
+  if (e.code === "Space") { e.preventDefault(); show(); }
+  else if (["1", "2", "3", "4"].includes(e.key)) void rate(Number(e.key));
+  else if (e.code === "KeyR" && current && !$("answer").hidden) void say(current.back);
+  else if (e.code === "KeyE" && current && !$("answer").hidden && speakable(current.context)) void say(current.context);
+});
+
+next().catch(fail);

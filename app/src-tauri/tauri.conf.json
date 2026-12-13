@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Eng Cards",
+  "version": "0.1.0",
+  "identifier": "local.eng.cards",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{ "title": "Eng Cards", "width": 760, "height": 640 }],
+    "security": { "csp": null }
+  },
+  "bundle": { "active": true, "macOS": { "signingIdentity": "-" }, "targets": ["app"], "icon": ["icons/icon.png", "icons/icon.icns"] }
+}

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Eng Cards</title>
+  </head>
+  <body>
+    <header>
+      <nav>
+        <button data-tab="review" class="active">Повторение</button>
+        <button data-tab="talk">Разговор</button>
+        <button data-tab="add">Добавить</button>
+        <button data-tab="list">Карточки</button>
+      </nav>
+      <select id="voice">
+        <option value="bf_emma">Emma (британский, ж)</option>
+        <option value="bm_george">George (британский, м)</option>
+        <option value="af_heart">Heart (американский, ж)</option>
+        <option value="am_michael">Michael (американский, м)</option>
+      </select>
+      <select id="speed">
+        <option value="1">обычная скорость</option>
+        <option value="0.8">медленно</option>
+      </select>
+    </header>
+    <p id="error"></p>
+    <main>
+      <section id="review">
+        <p id="count"></p>
+        <div id="card">
+          <p id="front"></p>
+          <div id="answer" hidden>
+            <p id="back"></p>
+            <p id="context"></p>
+            <button id="say">🔊 Фраза (R)</button>
+            <button id="say-example">🔊 Пример (E)</button>
+          </div>
+        </div>
+        <button id="show">Показать ответ (пробел)</button>
+        <div id="ratings" hidden>
+          <button data-rating="1">Забыл (1)<small></small></button>
+          <button data-rating="2">Трудно (2)<small></small></button>
+          <button data-rating="3">Хорошо (3)<small></small></button>
+          <button data-rating="4">Легко (4)<small></small></button>
+        </div>
+      </section>
+      <section id="talk" hidden>
+        <p>Надень наушники, иначе модель услышит сама себя.</p>
+        <button id="talk-toggle">🎙 Начать разговор</button>
+        <button id="suggest">Разобрать разговор</button>
+        <div id="chat"></div>
+        <p id="talk-status"></p>
+        <ul id="suggestions"></ul>
+        <button id="accept" hidden>Добавить выбранные</button>
+      </section>
+      <section id="add" hidden>
+        <p>По одной карточке в строке: <code>по-русски;in English;пример</code></p>
+        <textarea id="lines" rows="10"></textarea>
+        <button id="save">Добавить</button>
+        <p id="saved"></p>
+      </section>
+      <section id="list" hidden><ul id="items"></ul></section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

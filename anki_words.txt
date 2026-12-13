@@ -1,0 +1,15 @@
+#separator:Semicolon
+#html:false
+#notetype:English
+#deck:English
+#columns:Front;Back;Context
+это стоит мне только времени;it only costs me time;Building my own app only costs me time.
+я думаю, что лучше;I'm wondering which is best;I'm wondering which option is best.
+уже готовое приложение;a ready-made app;Why build it if there is a ready-made app?
+что ты посоветуешь?;what do you recommend?;What do you recommend for speaking practice?
+может, начать со словаря?;maybe I could start with vocabulary;Maybe I could start with vocabulary and add speaking later.
+ждать с нетерпением;look forward to;После него форма на -ing: I'm looking forward to seeing you.
+я согласен;I agree;Не "I am agree". I agree with you.
+у нас закончилось (что-то);we've run out of;We've run out of milk.
+расширять словарный запас;to expand my vocabulary;I read every day to expand my vocabulary.
+бросить (привычку, занятие);to give up;Don't give up after the first week.

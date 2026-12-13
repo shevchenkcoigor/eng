@@ -1,0 +1,26 @@
+model,file,reference,hypothesis,wer,insertions,ref_words,mistakes_kept,mistakes_total,audio_s,proc_s
+groq:whisper-large-v3-turbo,clip01.m4a,I work as a software engineer and I live in Romania.,I work as a software engineer and live in Romania.,0.09090909090909091,0,11,0,0,5.44,0.3855990419979207
+groq:whisper-large-v3-turbo,clip02.m4a,He go to school every day by bus.,He go to school every day by bus.,0.0,0,8,1,1,4.416,0.29337033300544135
+groq:whisper-large-v3-turbo,clip03.m4a,Yesterday I have seen a very good film.,Yesterday I have seen a very good film.,0.0,0,8,1,1,4.0533125,0.3620717499870807
+groq:whisper-large-v3-turbo,clip04.m4a,She don't like coffee in the morning.,She don't like coffee in the morning.,0.0,0,7,1,1,3.2,0.2531098749896046
+groq:whisper-large-v3-turbo,clip05.m4a,Could you tell me where is the train station?,Could you tell me where is the train station?,0.0,0,9,1,1,3.4986875,0.25032808299874887
+groq:whisper-large-v3-turbo,clip06.m4a,I am working here since three years.,I'm working here since three years.,0.2857142857142857,0,7,0,1,4.0533125,0.2509344580175821
+groq:whisper-large-v3-turbo,clip07.m4a,We went to the beach last weekend and it was sunny.,We went to the beach last weekend and it was sunny.,0.0,0,11,0,0,5.7173125,0.3592645419994369
+groq:whisper-large-v3-turbo,clip08.m4a,There is many people in the shop today.,There is many people in the shop today.,0.0,0,8,1,1,3.6266875,0.32610945802298374
+groq:whisper-large-v3-turbo,clip09.m4a,I didn't went to the meeting because I was sick.,I didn't went to the meeting because I was sick.,0.0,0,10,1,1,4.352,0.27185162500245497
+groq:whisper-large-v3-turbo,clip10.m4a,My brother is more taller than me.,My brother is more taller than me.,0.0,0,7,1,1,3.7973125,0.26758908401825465
+groq:whisper-large-v3-turbo,clip11.m4a,Can you explain me this rule again?,Can you explain me this rule again?,0.0,0,7,1,1,3.4986875,0.26794424999388866
+groq:whisper-large-v3-turbo,clip12.m4a,The weather in Bucharest is getting colder every week.,The weather in Bucharest is getting colder every week.,0.0,0,9,0,0,4.288,0.33319712500087917
+groq:whisper-large-v3-turbo,clip13.m4a,If I will have time I will call you.,"If I will have time, I will call you.",0.0,0,9,1,1,3.7333125,0.34222500000032596
+groq:whisper-large-v3-turbo,clip14.m4a,I am agree with your opinion.,I agree with your opinion.,0.16666666666666666,0,6,0,1,3.3706875,0.34212129199295305
+groq:whisper-large-v3-turbo,clip15.m4a,She has two childs and a dog.,She has two childs and a dog.,0.0,0,7,1,1,3.3493125,0.35855745800654404
+groq:whisper-large-v3-turbo,clip16.m4a,I would like to book a table for four people at eight.,I would like to book a table for people at 8,0.08333333333333333,0,12,0,0,4.736,0.45286012499127537
+groq:whisper-large-v3-turbo,clip17.m4a,He said me that he is busy.,He said to me that he is busy.,0.14285714285714285,1,7,0,1,2.816,0.361701665999135
+groq:whisper-large-v3-turbo,clip18.m4a,I look forward to meet you next week.,I look forward to meet you next week.,0.0,0,8,1,1,2.5386875,0.24822154198773205
+groq:whisper-large-v3-turbo,clip19.m4a,Please send me the report before Friday afternoon.,Please send me the report before Friday afternoon.,0.0,0,8,0,0,3.6053125,0.27767887499067
+groq:whisper-large-v3-turbo,clip20.m4a,Last year I travel to Spain with my family.,Last year I traveled to Spain with my family.,0.1111111111111111,0,9,0,1,4.3306875,0.3356365000072401
+groq:whisper-large-v3-turbo,clip21.m4a,I have a lot of informations about this project.,I have a lot of information about this project.,0.1111111111111111,0,9,0,1,3.4773125,3.4637711249815766
+groq:whisper-large-v3-turbo,clip22.m4a,Thirty three thousand three hundred and thirty three.,"33,333",1.0,0,8,0,0,4.7786875,3.4822944159968756
+groq:whisper-large-v3-turbo,clip23.m4a,How long time do you need to finish it?,How long time do you need to finish it?,0.0,0,9,1,1,3.0506875,3.482621000002837
+groq:whisper-large-v3-turbo,clip24.m4a,The developer fixed the bug and deployed the new version.,The developer fixed the bug and developed the new version.,0.1,0,10,0,0,5.248,3.4990668340178672
+groq:whisper-large-v3-turbo,clip25.m4a,She is married with a doctor from Valencia.,She is married with a doctor from Valencia.,0.0,0,8,1,1,3.968,3.508799709001323
