@@ -13,5 +13,5 @@
     "windows": [{ "title": "Eng Cards", "width": 760, "height": 640 }],
     "security": { "csp": null }
   },
-  "bundle": { "active": true, "macOS": { "signingIdentity": "-" }, "targets": ["app"], "icon": ["icons/icon.png", "icons/icon.icns"] }
+  "bundle": { "active": true, "macOS": { "signingIdentity": "-", "entitlements": "Entitlements.plist" }, "targets": ["app"], "icon": ["icons/icon.png", "icons/icon.icns"] }
 }
