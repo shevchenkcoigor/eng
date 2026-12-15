@@ -1,12 +1,14 @@
 name: Build desktop app
 
-# `CI gate` (last job) is the one check that must pass before a pull request is merged. Add every new job to its
-# `needs`.
+# main takes pull requests through a merge queue; the only required status check is `CI gate` (last job), so
+# jobs can be renamed or added without touching the repository settings. Add every new job to its `needs`.
 
 on:
   push:
     branches: [main]
   pull_request:
+  # the merge queue's run on main plus the queued pull requests
+  merge_group:
   workflow_dispatch:
 
 permissions:

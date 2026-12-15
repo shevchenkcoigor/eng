@@ -52,7 +52,7 @@ The project root is baked in at build time (`CARGO_MANIFEST_DIR`), where `.env`,
   1. Run `cd app && npm run fix`, read what it changed, check, then commit in the worktree branch.
   2. `git push -u origin HEAD`.
   3. `gh pr create` into `main`; the body has `Closes #N`.
-  4. Wait for `CI gate` (it needs `Checks` and `Build`). Never merge a red pull request, bypass a check or change the protection to get around one. A failed check is fixed in the same worktree and pushed again.
+  4. Enable auto-merge (`gh pr merge --auto --merge`); `main` takes pull requests through a merge queue, so this only queues the PR: wait for `MERGED`. The required check is `CI gate` (it needs `Checks` and `Build`). Never merge a red pull request, bypass a check or change the protection to get around one. A failed check is fixed in the same worktree and pushed again.
   5. After the pull request shows `MERGED`: update local `main`, remove the worktree and the local branch.
 - CI: `build.yml` runs `checks.yml` (Lint, Frontend, Rust on macOS, Dependency audit), then the macOS build, then `CI gate`, the one check that must pass. A new job is added to the `needs` of `CI gate`. `checks.yml` is a reusable workflow, so a release workflow can call it later.
 - Dependabot (`.github/dependabot.yml`) opens weekly grouped updates for npm, cargo and GitHub Actions.
