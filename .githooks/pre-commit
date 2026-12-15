@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Fast checks only, no changes to files; CI runs the full set. Fix with `cd app && npm run fix`.
+# Enable once: git config core.hooksPath .githooks
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)/app"
+
+staged=$(git diff --cached --name-only --relative)
+
+if grep -qE '^src-tauri/.*\.rs$' <<<"$staged"; then
+  (cd src-tauri && cargo fmt --check) || { echo "pre-commit: Rust code is not formatted. Run: cd app && npm run fix" >&2; exit 1; }
+fi

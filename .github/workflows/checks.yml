@@ -1,0 +1,82 @@
+name: Checks
+
+# Shared by build.yml (pull requests and main) and release.yml (before a release, when there is one).
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  # Fast: no compilation and no system libraries, so style errors show up first.
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install # as in rust-toolchain.toml
+      - name: cargo fmt
+        working-directory: app/src-tauri
+        run: cargo fmt --check
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+      - run: npm run build # tsc --noEmit && vite build
+
+  # The app is macOS only (microphone entitlement, local speech model), so Rust is checked on macOS.
+  rust:
+    name: Rust (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: rustup toolchain install # as in rust-toolchain.toml
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Tauri embeds app/dist at compile time.
+      - run: npm ci && npm run build
+        working-directory: app
+      - name: cargo clippy
+        working-directory: app/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo test
+        working-directory: app/src-tauri
+        run: cargo test
+
+  # Known vulnerabilities in npm packages and Rust crates. A newly published advisory can turn this red without
+  # any change in the code.
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: npm audit
+        working-directory: app
+        run: npm audit --audit-level=high
+      - name: cargo audit
+        working-directory: app/src-tauri
+        run: cargo audit

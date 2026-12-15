@@ -1,58 +1,65 @@
-# STT benchmark for learner speech
+# Eng Cards
 
-Compares local Whisper (tiny.en, base.en, small.en, large-v3-turbo) and Groq's free
-cloud Whisper large-v3-turbo on your own recordings.
+A desktop app (Tauri 2: Rust core, TypeScript UI) for learning English: spaced-repetition cards,
+speech synthesis on your own machine, and a voice conversation with a tutor.
 
-## 1. Install
-
-```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install faster-whisper jiwer requests
-```
-
-ffmpeg must be installed (`sudo apt install ffmpeg` / `brew install ffmpeg`).
-
-## 2. Record
-
-- Read each sentence in `references.csv` **exactly as written, mistakes included**.
-- Save as `clips/clip01.wav` … `clips/clip25.wav` (m4a/mp3 from a phone also work;
-  just fix the file names in the CSV).
-- Speak naturally, not slowly. Record a few in a noisy room too.
-- Optional: ask friends or family with other accents to record a copy in another folder
-  and run with `--clips their_folder`.
-
-`mistakes` column = the wrong phrase that must survive in the transcript, `|` separates
-several. Leave empty for correct sentences. Add your own lines freely.
-
-## 3. Run
-
-```bash
-export GROQ_API_KEY=gsk_...   # optional, free at console.groq.com, no card needed
-python stt_bench.py
-```
-
-The first run downloads the models (~2.5 GB in total, mostly turbo).
-
-Useful variants:
-
-```bash
-python stt_bench.py --models base.en small.en          # fewer models
-python stt_bench.py --no-groq                          # local only
-python stt_bench.py --prompt "Transcribe exactly as spoken, keep grammar mistakes."
-python stt_bench.py --beam 1                           # greedy, faster
-```
-
-## 4. Read the table
-
-| column | meaning |
+| Tab | What it does |
 |---|---|
-| WER % | words wrong vs. what you said: **lower is better** |
-| mistakes kept | your deliberate mistakes left untouched: **higher is better** |
-| insertions | invented words (hallucinations) |
-| RTF | seconds of work per second of audio (0.1 = 10× faster than real time) |
-| load s | model load time |
+| Review (Повторение) | A card queue scheduled by FSRS (`rs-fsrs`); rate a card again / hard / good / easy; a button reads the phrase and the example aloud |
+| Talk (Разговор) | A live voice dialogue over Gemini Live: microphone, speakers, you can interrupt the tutor. The cards due today are practised in the conversation; "Interview" mode runs a job interview |
+| Add (Добавить) | Import lines `front;back;context`; after a conversation Gemini suggests new cards from the transcript, skipping ones you already have |
+| Cards (Карточки) | List and delete |
+| Settings (Настройки) | Voice and speech speed, level (A2–C1), a few words about yourself, how mistakes are corrected (right away / only serious ones / at the end) |
 
-`results.csv` has every transcript, so you can see exactly what each model heard.
+The UI text is in Russian.
 
-**Decision rule of thumb:** if base.en or small.en is within a few WER points of Groq
-turbo and keeps most mistakes, local is enough for the app.
+Storage: SQLite (`cards.db` in the app data folder). The review log is append-only and the FSRS state is
+replayed from it. Speech: Kokoro through ONNX, fully local; generated WAV files are cached on disk.
+On the first start an empty database is filled from `anki_words.txt` (an Anki export, fields separated by `;`).
+
+## Requirements
+
+- macOS. The app is built and checked there; the microphone permission is set in `Info.plist` and `Entitlements.plist`.
+- Rust: the version is pinned in `rust-toolchain.toml`, `rustup` installs it by itself.
+- Node.js: the version is in `.nvmrc`.
+- A Gemini API key in `.env` at the repository root (the file is not in git):
+
+  ```
+  GEMINI_API_KEY=...
+  ```
+
+- The Kokoro model in `models/kokoro/` (not in git): `model.onnx` and a `voices/` folder with
+  `<voice>.bin` files (`af_heart`, `am_michael`, `bf_emma`, `bm_george`, ...).
+
+The project folder is baked into the build (`CARGO_MANIFEST_DIR`), so the app is meant to be built locally on this machine.
+
+## Run and build
+
+```bash
+cd app
+npm ci
+npm run tauri -- dev                        # development: Vite + Rust
+npm run tauri -- build --bundles app        # Eng Cards.app in app/src-tauri/target/release/bundle/macos/
+```
+
+Use headphones for conversations: there is no echo cancellation, so the speakers would interrupt the tutor.
+
+## Checks
+
+The same ones CI runs (`.github/workflows/checks.yml`):
+
+```bash
+cd app && npm run build                                    # tsc --noEmit && vite build
+cd app/src-tauri && cargo fmt --check
+cd app/src-tauri && cargo clippy --all-targets -- -D warnings
+cd app/src-tauri && cargo test
+cd app && npm audit --audit-level=high && (cd src-tauri && cargo audit)
+```
+
+`cd app && npm run fix` applies the automatic fixes (`cargo clippy --fix`, `cargo fmt`). After cloning, enable the
+hooks once: `git config core.hooksPath .githooks` (`pre-commit` checks `cargo fmt`, `pre-push` blocks pushes to `main`).
+
+## Contributing
+
+`main` changes only through a pull request: a branch in its own worktree, a green `CI gate`, then the merge.
+Details and the code layout are in `CLAUDE.md`.

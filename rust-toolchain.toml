@@ -1,0 +1,6 @@
+# One Rust version locally and in CI: a new stable cannot turn clippy red by itself. Raise it on purpose.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["aarch64-apple-darwin"]
