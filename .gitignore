@@ -1,10 +1,4 @@
 .env
-.venv/
-__pycache__/
 .DS_Store
 # downloaded speech models
 models/
-# own voice recordings and conversations
-clips/
-chat_workdir/
-tts_out/

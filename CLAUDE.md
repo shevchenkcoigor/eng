@@ -43,7 +43,7 @@ The project root is baked in at build time (`CARGO_MANIFEST_DIR`), where `.env`,
 
 - The stack is Rust, TypeScript and Tauri only. Do not add scripts in other languages, and do not describe the project as anything else.
 - Never delete or overwrite the real `cards.db` (the review history is in it); experiment with a copy.
-- `.env`, `models/`, `clips/`, `chat_workdir/` and `tts_out/` are local data and stay out of git. Never print or commit the API key.
+- `.env` and `models/` are local data and stay out of git. Never print or commit the API key.
 - No echo cancellation: a conversation needs headphones.
 - Rust: edition 2024, the toolchain is pinned in `rust-toolchain.toml` (`rustfmt`, `clippy`); raise the pin on purpose, in its own pull request. The `rust-guidelines` and `google-ts-style` skills apply when writing Rust and TypeScript.
 - A new feature requires a GitHub issue; if none exists, `gh issue create` before starting. Reference it in commits (`refs #N`) and in the pull request (`Closes #N`).
