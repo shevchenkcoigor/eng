@@ -16,9 +16,14 @@ const LIVE_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.gen
 const LIVE_MODEL: &str = "models/gemini-4-live";
 const TEXT_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
+/// Limit for opening the Live websocket.
 const TIMEOUT: Duration = Duration::from_secs(60);
-/// Pause before the single retry of a card request that failed for a transient reason.
-const RETRY_PAUSE: Duration = Duration::from_secs(5);
+/// Limit for one attempt of a card request; a longer wait is a stuck connection, so retry instead.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Paid requests per analysis, the first one included.
+const MAX_ATTEMPTS: u32 = 4;
+/// Pause after the first failed attempt; it doubles after each next one (2 s, 4 s, 8 s).
+const BASE_PAUSE: Duration = Duration::from_secs(2);
 
 const TUTOR: &str = "You are a friendly English conversation partner for a learner of English. \
 You are heard through speakers, so answer in 1 to 3 short, natural spoken sentences and keep the \
@@ -328,28 +333,39 @@ enum Failure {
     Fatal(anyhow::Error),
 }
 
-/// Runs `attempt`, and once more after `pause` if the first failure was transient.
+/// Pause before attempt `next` (2 or more): `base` doubled for each earlier retry.
+fn backoff(base: Duration, next: u32) -> Duration {
+    base * 2u32.pow(next.saturating_sub(2))
+}
+
+/// Runs `attempt` up to `MAX_ATTEMPTS` times, pausing with back-off between tries; only transient failures are retried.
 /// The caller keeps the session registered as running meanwhile, so a retry is never a second job.
-async fn retry_once<T, F, Fut>(pause: Duration, mut attempt: F) -> Result<T>
+async fn retry<T, F, Fut>(base: Duration, mut attempt: F) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, Failure>>,
 {
-    match attempt().await {
-        Ok(value) => Ok(value),
-        Err(Failure::Fatal(e)) => Err(e),
-        Err(Failure::Transient(e)) => {
-            eprintln!("suggest: transient failure, retrying in {pause:?}: {e:#}");
-            tokio::time::sleep(pause).await;
-            attempt()
-                .await
-                .map_err(|(Failure::Transient(e) | Failure::Fatal(e))| e)
+    let mut number = 1;
+    loop {
+        match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(Failure::Fatal(e)) => return Err(e),
+            Err(Failure::Transient(e)) if number >= MAX_ATTEMPTS => return Err(e),
+            Err(Failure::Transient(e)) => {
+                number += 1;
+                let pause = backoff(base, number);
+                eprintln!(
+                    "suggest: attempt {} of {MAX_ATTEMPTS} failed, retrying in {pause:?}: {e:#}",
+                    number - 1
+                );
+                tokio::time::sleep(pause).await;
+            }
         }
     }
 }
 
 /// Asks the text model for cards and filters its reply; see `select`.
-/// One transient failure is retried once after a pause.
+/// Transient failures are retried with back-off, see `retry`.
 pub async fn suggest(key: &str, transcript: &str, known: &[&str]) -> Result<Vec<Suggestion>> {
     let prompt = format!(
         "{} Do not repeat these existing fronts: {}\n\n{transcript}",
@@ -375,7 +391,7 @@ pub async fn suggest(key: &str, transcript: &str, known: &[&str]) -> Result<Vec<
             }},
         },
     });
-    let text = retry_once(RETRY_PAUSE, || request_text(key, &body, transcript.len())).await?;
+    let text = retry(BASE_PAUSE, || request_text(key, &body, transcript.len())).await?;
     Ok(select(parse(&text)?, known))
 }
 
@@ -383,7 +399,7 @@ pub async fn suggest(key: &str, transcript: &str, known: &[&str]) -> Result<Vec<
 async fn request_text(key: &str, body: &Value, transcript_len: usize) -> Result<String, Failure> {
     let started = Instant::now();
     let response = reqwest::Client::builder()
-        .timeout(TIMEOUT)
+        .timeout(ATTEMPT_TIMEOUT)
         .build()
         .map_err(|e| Failure::Fatal(e.into()))?
         .post(TEXT_URL)
@@ -563,10 +579,26 @@ mod tests {
         assert!(extract_prompt().contains(&format!("at most {MAX_CARDS} flashcards")));
     }
 
+    #[test]
+    fn backoff_schedule_is_2_4_8_seconds() {
+        let pauses: Vec<u64> = (2..=MAX_ATTEMPTS)
+            .map(|n| backoff(BASE_PAUSE, n).as_secs())
+            .collect();
+        assert_eq!(pauses, [2, 4, 8]);
+        assert_eq!(MAX_ATTEMPTS, 4);
+        assert_eq!(ATTEMPT_TIMEOUT, Duration::from_secs(20));
+        let worst = ATTEMPT_TIMEOUT * MAX_ATTEMPTS
+            + pauses
+                .iter()
+                .map(|s| Duration::from_secs(*s))
+                .sum::<Duration>();
+        assert_eq!(worst, Duration::from_secs(94));
+    }
+
     #[tokio::test]
-    async fn retries_a_transient_failure_once() {
+    async fn succeeds_after_a_transient_failure() {
         let calls = std::cell::Cell::new(0);
-        let result = retry_once(Duration::ZERO, || {
+        let result = retry(Duration::ZERO, || {
             calls.set(calls.get() + 1);
             let n = calls.get();
             async move {
@@ -583,21 +615,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gives_up_after_the_second_transient_failure() {
+    async fn retries_up_to_the_last_attempt() {
         let calls = std::cell::Cell::new(0);
-        let result: Result<()> = retry_once(Duration::ZERO, || {
+        let result = retry(Duration::ZERO, || {
+            calls.set(calls.get() + 1);
+            let n = calls.get();
+            async move {
+                if n < MAX_ATTEMPTS {
+                    Err(Failure::Transient(anyhow::anyhow!("timed out")))
+                } else {
+                    Ok("cards")
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), "cards");
+        assert_eq!(calls.get(), MAX_ATTEMPTS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_after_four_transient_failures_waiting_the_schedule() {
+        let calls = std::cell::Cell::new(0);
+        let started = tokio::time::Instant::now();
+        let result: Result<()> = retry(BASE_PAUSE, || {
             calls.set(calls.get() + 1);
             async { Err(Failure::Transient(anyhow::anyhow!("timed out"))) }
         })
         .await;
         assert!(result.is_err());
-        assert_eq!(calls.get(), 2, "never a third paid call");
+        assert_eq!(calls.get(), 4, "never a fifth paid call");
+        assert_eq!(started.elapsed(), Duration::from_secs(14));
     }
 
     #[tokio::test]
     async fn does_not_retry_a_fatal_failure() {
         let calls = std::cell::Cell::new(0);
-        let result: Result<()> = retry_once(Duration::ZERO, || {
+        let result: Result<()> = retry(Duration::ZERO, || {
             calls.set(calls.get() + 1);
             async { Err(Failure::Fatal(anyhow::anyhow!("400 bad request"))) }
         })
