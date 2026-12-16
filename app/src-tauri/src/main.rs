@@ -5,6 +5,7 @@ mod assets;
 mod audio;
 mod db;
 mod gemini;
+mod recording;
 mod talk;
 mod tts;
 
@@ -26,6 +27,8 @@ struct App {
     /// Where `.env` is looked for, best first.
     dirs: Vec<PathBuf>,
     db: Mutex<Db>,
+    /// Where the audio of the conversations is stored.
+    recordings: PathBuf,
     tts: Mutex<Tts>,
     /// Sessions being analysed right now.
     running: analysis::Running,
@@ -125,6 +128,14 @@ fn start_talk(
     Ok(())
 }
 
+/// The WAV bytes of a stored line, by its name `<session>/<message id>.wav`.
+#[tauri::command]
+fn recording(app: State<'_, App>, name: String) -> Result<Response, String> {
+    recording::read(&app.recordings, &name)
+        .map(Response::new)
+        .map_err(text)
+}
+
 #[tauri::command]
 fn stop_talk(app: State<'_, App>) {
     if let Some(stop) = lock(&app.talk).take() {
@@ -155,6 +166,7 @@ fn main() {
                 talk: Mutex::default(),
                 dirs,
                 db: Mutex::new(db),
+                recordings: data.join("recordings"),
                 tts,
                 running: analysis::Running::default(),
             });
@@ -162,7 +174,8 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            queue, rate, import, items, delete, speak, suggest, reanalyse, start_talk, stop_talk
+            queue, rate, import, items, delete, speak, suggest, reanalyse, start_talk, stop_talk,
+            recording
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the Tauri application");

@@ -144,11 +144,22 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn add_message(&self, session: i64, role: &str, text: &str) -> Result<()> {
+    /// Stores one line and returns its id.
+    pub fn add_message(&self, session: i64, role: &str, text: &str) -> Result<i64> {
         self.0.execute(
             "INSERT INTO messages (session_id, role, text) VALUES (?1, ?2, ?3)",
             params![session, role, text],
         )?;
+        Ok(self.0.last_insert_rowid())
+    }
+
+    /// Remembers the recording of a line: its name relative to the recordings directory.
+    pub fn set_audio(&self, message: i64, name: &str) -> Result<()> {
+        let changed = self.0.execute(
+            "UPDATE messages SET audio = ?2 WHERE rowid = ?1",
+            params![message, name],
+        )?;
+        anyhow::ensure!(changed == 1, "нет реплики {message}");
         Ok(())
     }
 
@@ -404,6 +415,8 @@ const MIGRATIONS: &[&str] = &[
        error TEXT,
        updated_at INTEGER NOT NULL
      );",
+    // 4: the recording of a line, `<session>/<message id>.wav` relative to the recordings directory.
+    "ALTER TABLE messages ADD COLUMN audio TEXT;",
 ];
 
 /// Tables whose row counts must not shrink during a migration (the log is append-only).
@@ -766,6 +779,34 @@ mod tests {
             [],
         );
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn migration_4_adds_audio_and_keeps_messages() {
+        let file = TempDb::new();
+        old_schema(&file.0);
+        {
+            // A database at version 3, as released before recordings existed.
+            let conn = Connection::open(&file.0).unwrap();
+            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.execute_batch(MIGRATIONS[2]).unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+        }
+        let db = Db::open(&file.0).unwrap();
+        assert_eq!(version(&db), latest());
+        assert_eq!(db.transcript(7).unwrap(), "learner: hi");
+        let audio = |db: &Db, id: i64| -> Option<String> {
+            db.0.query_row("SELECT audio FROM messages WHERE rowid = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(audio(&db, 1), None);
+        let id = db.add_message(7, "tutor", "hello").unwrap();
+        assert_eq!(audio(&db, id), None);
+        db.set_audio(id, "7/2.wav").unwrap();
+        assert_eq!(audio(&db, id).as_deref(), Some("7/2.wav"));
+        assert_eq!(audio(&db, 1), None);
     }
 
     #[test]

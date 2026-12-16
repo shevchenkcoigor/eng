@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
+use crate::recording::{Clip, Recorder};
+
 const LIVE_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const LIVE_MODEL: &str = "models/gemini-4-live";
 const TEXT_URL: &str =
@@ -51,6 +53,13 @@ pub struct Profile {
     pub cards: bool,
     /// Run the conversation as a job interview.
     interview: bool,
+    /// Save the audio of the lines; on unless the UI says otherwise.
+    #[serde(default = "record_by_default")]
+    pub record: bool,
+}
+
+fn record_by_default() -> bool {
+    true
 }
 
 /// The system instruction for one conversation.
@@ -147,16 +156,19 @@ pub enum Output {
     /// The learner started talking over the tutor: drop queued speech.
     Interrupted,
     /// Text of the current turn so far; `done` once the turn is over.
+    /// `clip` is the audio of a finished line, only when recording was asked for.
     Line {
         role: &'static str,
         text: String,
         done: bool,
+        clip: Option<Clip>,
     },
 }
 
-/// Talks until `stop` fires. `mic` carries 16 kHz mono chunks.
+/// Talks until `stop` fires. `mic` carries 16 kHz mono chunks; with `record` the finished lines carry their audio.
 pub async fn live(
     key: &str,
+    record: bool,
     instruction: &str,
     mut mic: mpsc::Receiver<Vec<i16>>,
     mut stop: oneshot::Receiver<()>,
@@ -179,14 +191,26 @@ pub async fn live(
     socket.send(Message::text(setup.to_string())).await?;
 
     let (mut learner, mut tutor) = (String::new(), String::new());
-    let flush = |learner: &mut String, tutor: &mut String, out: &mut dyn FnMut(Output)| {
-        for (role, text) in [("learner", learner), ("tutor", tutor)] {
+    let mut recorder = record.then(Recorder::default);
+    let flush = |learner: &mut String,
+                 tutor: &mut String,
+                 recorder: &mut Option<Recorder>,
+                 out: &mut dyn FnMut(Output)| {
+        let clips = recorder
+            .as_mut()
+            .map(|r| [r.take_learner(), r.take_tutor()])
+            .unwrap_or_default();
+        for ((role, text), clip) in [("learner", learner), ("tutor", tutor)]
+            .into_iter()
+            .zip(clips)
+        {
             let text = std::mem::take(text);
             if !text.trim().is_empty() {
                 out(Output::Line {
                     role,
                     text: text.trim().to_owned(),
                     done: true,
+                    clip,
                 });
             }
         }
@@ -196,6 +220,9 @@ pub async fn live(
         tokio::select! {
             _ = &mut stop => break Ok(()),
             Some(chunk) = mic.recv(), if ready => {
+                if let Some(r) = &mut recorder {
+                    r.mic(&chunk);
+                }
                 let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
                 let message = json!({"realtimeInput": {"audio": {
                     "data": STANDARD.encode(bytes), "mimeType": "audio/pcm;rate=16000"}}});
@@ -224,30 +251,37 @@ pub async fn live(
                 let content = &value["serverContent"];
                 if content["interrupted"] == true {
                     out(Output::Interrupted);
-                    flush(&mut learner, &mut tutor, &mut out);
+                    flush(&mut learner, &mut tutor, &mut recorder, &mut out);
                 }
                 for (field, role, buffer) in [
                     ("inputTranscription", "learner", &mut learner),
                     ("outputTranscription", "tutor", &mut tutor),
                 ] {
                     if let Some(text) = content[field]["text"].as_str() {
+                        if let (Some(r), "learner") = (&mut recorder, role) {
+                            r.learner_text();
+                        }
                         buffer.push_str(text);
-                        out(Output::Line { role, text: buffer.clone(), done: false });
+                        out(Output::Line { role, text: buffer.clone(), done: false, clip: None });
                     }
                 }
                 for part in content["modelTurn"]["parts"].as_array().into_iter().flatten() {
                     if let Some(data) = part["inlineData"]["data"].as_str() {
                         let bytes = STANDARD.decode(data)?;
-                        out(Output::Audio(bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect()));
+                        let speech: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+                        if let Some(r) = &mut recorder {
+                            r.tutor_audio(&speech);
+                        }
+                        out(Output::Audio(speech));
                     }
                 }
                 if content["turnComplete"] == true {
-                    flush(&mut learner, &mut tutor, &mut out);
+                    flush(&mut learner, &mut tutor, &mut recorder, &mut out);
                 }
             }
         }
     };
-    flush(&mut learner, &mut tutor, &mut out);
+    flush(&mut learner, &mut tutor, &mut recorder, &mut out);
     // Best effort: the session ends anyway when the connection is dropped.
     let _ = socket.close(None).await;
     result
