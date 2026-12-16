@@ -51,6 +51,10 @@ On the first start an empty database is filled from `anki_words.txt` (an Anki ex
 
 Приложение сначала ищет модель и `.env` в папке данных, поэтому сборка из git worktree не требует копий этих файлов.
 
+Записи разговоров лежат в `~/Library/Application Support/local.eng.cards/recordings/<сессия>/<id>.wav`
+(по одному WAV на реплику, ученик и тьютор). Галочка «Записывать звук» действует только на следующие разговоры;
+уже сохранённые файлы приложение никогда не удаляет само.
+
 ## Run and build
 
 ```bash

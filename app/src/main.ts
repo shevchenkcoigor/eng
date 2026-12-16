@@ -93,11 +93,71 @@ async function list(): Promise<void> {
 }
 
 type TalkEvent =
-  | { kind: "line"; role: "learner" | "tutor"; text: string; done: boolean }
+  | { kind: "line"; role: "learner" | "tutor"; text: string; done: boolean; audio: string | null }
   | { kind: "end"; error: string | null };
 
 let talking = false;
 const open = new Map<string, HTMLElement>();
+
+/** Blob URLs of the fetched recordings by file name, so a second play does not fetch again. */
+const clipUrls = new Map<string, string>();
+let clipGeneration = 0;
+const fetching = new Set<HTMLButtonElement>();
+let clip: { name: string; player: HTMLAudioElement; button: HTMLButtonElement } | null = null;
+
+function stopClip(): void {
+  if (!clip) return;
+  clip.player.pause();
+  clip.button.textContent = "▶";
+  clip = null;
+}
+
+/** Stops playback and frees every fetched recording. */
+function clearClips(): void {
+  clipGeneration++;
+  stopClip();
+  clipUrls.forEach((url) => URL.revokeObjectURL(url));
+  clipUrls.clear();
+}
+
+async function toggleClip(name: string, button: HTMLButtonElement): Promise<void> {
+  if (fetching.has(button)) return;
+  if (clip?.button === button) {
+    stopClip();
+    return;
+  }
+  stopClip();
+  const generation = clipGeneration;
+  fetching.add(button);
+  try {
+    let url = clipUrls.get(name);
+    if (!url) {
+      const wav = await invoke<ArrayBuffer>("recording", { name });
+      const fresh = URL.createObjectURL(new Blob([wav], { type: "audio/wav" }));
+      if (generation !== clipGeneration) {
+        // The chat was cleared or the tab left while the file was loading.
+        URL.revokeObjectURL(fresh);
+        return;
+      }
+      url = fresh;
+      clipUrls.set(name, url);
+    }
+    stopClip();
+    const player = new Audio(url);
+    player.onended = () => { if (clip?.player === player) stopClip(); };
+    clip = { name, player, button };
+    button.textContent = "⏸";
+    await player.play();
+    $("error").textContent = "";
+  } catch (error) {
+    // pause() rejects a pending play() with AbortError: that is a stop, not a failure.
+    if (error instanceof DOMException && error.name === "AbortError") return;
+    stopClip();
+    fail(error);
+  } finally {
+    fetching.delete(button);
+  }
+}
 
 function setTalking(value: boolean): void {
   talking = value;
@@ -126,11 +186,24 @@ function onTalk(event: TalkEvent): void {
   if (!line) {
     line = document.createElement("p");
     line.className = event.role;
+    line.append(document.createElement("span"));
     open.set(event.role, line);
     $("chat").append(line);
   }
-  line.textContent = `${event.role === "learner" ? "Ты" : "ИИ"}: ${event.text}`;
-  if (event.done) open.delete(event.role);
+  const label = line.querySelector("span");
+  if (label) label.textContent = `${event.role === "learner" ? "Ты" : "ИИ"}: ${event.text}`;
+  if (event.done) {
+    open.delete(event.role);
+    const name = event.audio;
+    if (name) {
+      const button = document.createElement("button");
+      button.className = "clip";
+      button.textContent = "▶";
+      button.title = "Прослушать";
+      button.onclick = () => void toggleClip(name, button);
+      line.append(button);
+    }
+  }
   $("chat").scrollTop = $("chat").scrollHeight;
 }
 
@@ -138,6 +211,7 @@ const level = $<HTMLSelectElement>("level");
 const correction = $<HTMLSelectElement>("correction");
 const about = $<HTMLTextAreaElement>("about");
 const useCards = $<HTMLInputElement>("use-cards");
+const record = $<HTMLInputElement>("record");
 
 for (const field of [level, correction, about]) {
   field.value = localStorage.getItem(field.id) ?? field.value;
@@ -145,6 +219,8 @@ for (const field of [level, correction, about]) {
 }
 useCards.checked = localStorage.getItem(useCards.id) !== "false";
 useCards.onchange = () => localStorage.setItem(useCards.id, String(useCards.checked));
+record.checked = localStorage.getItem(record.id) !== "false";
+record.onchange = () => localStorage.setItem(record.id, String(record.checked));
 
 async function toggleTalk(interview: boolean): Promise<void> {
   try {
@@ -154,6 +230,7 @@ async function toggleTalk(interview: boolean): Promise<void> {
     }
     const events = new Channel<TalkEvent>();
     events.onmessage = onTalk;
+    clearClips();
     $("chat").replaceChildren();
     stopPolling();
     $("suggestions").replaceChildren();
@@ -162,7 +239,7 @@ async function toggleTalk(interview: boolean): Promise<void> {
     $("error").textContent = "";
     setTalking(true);
     $("talk-status").textContent = "Идёт разговор. ИИ поздоровается первым.";
-    const profile = { level: level.value, about: about.value, correction: correction.value, cards: useCards.checked, interview };
+    const profile = { level: level.value, about: about.value, correction: correction.value, cards: useCards.checked, record: record.checked, interview };
     await invoke("start_talk", { profile, events });
   } catch (error) {
     setTalking(false);
@@ -319,6 +396,7 @@ for (const tab of document.querySelectorAll<HTMLButtonElement>("nav button")) {
     stopPolling();
     document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b === tab));
     document.querySelectorAll<HTMLElement>("main section").forEach((s) => { s.hidden = s.id !== tab.dataset.tab; });
+    if (tab.dataset.tab !== "talk") clearClips();
     if (tab.dataset.tab === "review") next().catch(fail);
     if (tab.dataset.tab === "list") list().catch(fail);
   };
