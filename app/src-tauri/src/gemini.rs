@@ -1,9 +1,10 @@
 //! Gemini API: the live voice session and the card suggestions made from a transcript.
 
+use std::future::Future;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -14,8 +15,10 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 const LIVE_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const LIVE_MODEL: &str = "models/gemini-4-live";
 const TEXT_URL: &str =
-    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent";
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// Pause before the single retry of a card request that failed for a transient reason.
+const RETRY_PAUSE: Duration = Duration::from_secs(5);
 
 const TUTOR: &str = "You are a friendly English conversation partner for a learner of English. \
 You are heard through speakers, so answer in 1 to 3 short, natural spoken sentences and keep the \
@@ -316,7 +319,37 @@ fn select(candidates: Vec<Candidate>, known: &[&str]) -> Vec<Suggestion> {
     kept
 }
 
+/// Why one model request failed; only a transient failure is worth a second try.
+#[derive(Debug)]
+enum Failure {
+    /// No reply in time, the connection broke, or the service was overloaded (429, 5xx).
+    Transient(anyhow::Error),
+    /// Retrying gives the same result: a rejected request or an unusable reply.
+    Fatal(anyhow::Error),
+}
+
+/// Runs `attempt`, and once more after `pause` if the first failure was transient.
+/// The caller keeps the session registered as running meanwhile, so a retry is never a second job.
+async fn retry_once<T, F, Fut>(pause: Duration, mut attempt: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, Failure>>,
+{
+    match attempt().await {
+        Ok(value) => Ok(value),
+        Err(Failure::Fatal(e)) => Err(e),
+        Err(Failure::Transient(e)) => {
+            eprintln!("suggest: transient failure, retrying in {pause:?}: {e:#}");
+            tokio::time::sleep(pause).await;
+            attempt()
+                .await
+                .map_err(|(Failure::Transient(e) | Failure::Fatal(e))| e)
+        }
+    }
+}
+
 /// Asks the text model for cards and filters its reply; see `select`.
+/// One transient failure is retried once after a pause.
 pub async fn suggest(key: &str, transcript: &str, known: &[&str]) -> Result<Vec<Suggestion>> {
     let prompt = format!(
         "{} Do not repeat these existing fronts: {}\n\n{transcript}",
@@ -342,30 +375,81 @@ pub async fn suggest(key: &str, transcript: &str, known: &[&str]) -> Result<Vec<
             }},
         },
     });
+    let text = retry_once(RETRY_PAUSE, || request_text(key, &body, transcript.len())).await?;
+    Ok(select(parse(&text)?, known))
+}
+
+/// One request to the text model; logs the transcript size and the time to the first byte and to the full reply.
+async fn request_text(key: &str, body: &Value, transcript_len: usize) -> Result<String, Failure> {
+    let started = Instant::now();
     let response = reqwest::Client::builder()
         .timeout(TIMEOUT)
-        .build()?
+        .build()
+        .map_err(|e| Failure::Fatal(e.into()))?
         .post(TEXT_URL)
         .header("x-goog-api-key", key)
-        .json(&body)
+        .json(body)
         .send()
-        .await?;
+        .await
+        .map_err(|e| {
+            eprintln!(
+                "suggest: no response after {:?} (transcript {transcript_len} bytes, timeout: {})",
+                started.elapsed(),
+                e.is_timeout()
+            );
+            Failure::Transient(e.into())
+        })?;
+    let first_byte = started.elapsed();
     let status = response.status();
-    let value: Value = response.json().await?;
+    let body = response
+        .text()
+        .await
+        .map_err(|e| Failure::Transient(e.into()))?;
+    eprintln!(
+        "suggest: {status}, transcript {transcript_len} bytes, first byte {first_byte:?}, full reply {:?}",
+        started.elapsed()
+    );
+    reply_text(status, &body)
+}
+
+/// Turns a status and body into the reply text or a classified failure.
+/// A non-JSON error page keeps its status; only a 2xx body that does not decode is transient.
+fn reply_text(status: reqwest::StatusCode, body: &str) -> Result<String, Failure> {
+    let value: Option<Value> = serde_json::from_str(body).ok();
     if !status.is_success() {
-        bail!(
-            "Gemini: {status}: {}",
-            value["error"]["message"].as_str().unwrap_or("")
-        );
+        let message = value
+            .as_ref()
+            .and_then(|v| v["error"]["message"].as_str())
+            .unwrap_or("");
+        let e = anyhow::anyhow!("Gemini: {status}: {message}");
+        return Err(if is_transient(status) {
+            Failure::Transient(e)
+        } else {
+            Failure::Fatal(e)
+        });
     }
+    let Some(value) = value else {
+        return Err(Failure::Transient(anyhow::anyhow!(
+            "Gemini: {status}: the reply is not JSON"
+        )));
+    };
     let text: String = value["candidates"][0]["content"]["parts"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|part| part["text"].as_str())
         .collect();
-    ensure!(!text.is_empty(), "Gemini вернул пустой ответ");
-    Ok(select(parse(&text)?, known))
+    if text.is_empty() {
+        return Err(Failure::Fatal(anyhow::anyhow!(
+            "Gemini вернул пустой ответ"
+        )));
+    }
+    Ok(text)
+}
+
+/// Overload and server errors pass by themselves; any other status repeats.
+fn is_transient(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
 #[cfg(test)]
@@ -477,5 +561,103 @@ mod tests {
     #[test]
     fn prompt_states_the_card_cap() {
         assert!(extract_prompt().contains(&format!("at most {MAX_CARDS} flashcards")));
+    }
+
+    #[tokio::test]
+    async fn retries_a_transient_failure_once() {
+        let calls = std::cell::Cell::new(0);
+        let result = retry_once(Duration::ZERO, || {
+            calls.set(calls.get() + 1);
+            let n = calls.get();
+            async move {
+                if n == 1 {
+                    Err(Failure::Transient(anyhow::anyhow!("timed out")))
+                } else {
+                    Ok("cards")
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), "cards");
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn gives_up_after_the_second_transient_failure() {
+        let calls = std::cell::Cell::new(0);
+        let result: Result<()> = retry_once(Duration::ZERO, || {
+            calls.set(calls.get() + 1);
+            async { Err(Failure::Transient(anyhow::anyhow!("timed out"))) }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 2, "never a third paid call");
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_a_fatal_failure() {
+        let calls = std::cell::Cell::new(0);
+        let result: Result<()> = retry_once(Duration::ZERO, || {
+            calls.set(calls.get() + 1);
+            async { Err(Failure::Fatal(anyhow::anyhow!("400 bad request"))) }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn only_overload_and_server_errors_are_transient() {
+        use reqwest::StatusCode;
+        assert!(is_transient(StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_transient(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!is_transient(StatusCode::BAD_REQUEST));
+        assert!(!is_transient(StatusCode::NOT_FOUND));
+    }
+
+    #[test]
+    fn non_json_error_pages_keep_their_status() {
+        use reqwest::StatusCode;
+        let page = "<html>Not Found</html>";
+        let fatal = reply_text(StatusCode::NOT_FOUND, page).unwrap_err();
+        assert!(matches!(&fatal, Failure::Fatal(e) if e.to_string().contains("404")));
+        let transient = reply_text(StatusCode::SERVICE_UNAVAILABLE, "").unwrap_err();
+        assert!(matches!(&transient, Failure::Transient(e) if e.to_string().contains("503")));
+    }
+
+    #[test]
+    fn json_error_message_and_success_body_are_read() {
+        use reqwest::StatusCode;
+        let err = reply_text(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"bad key"}}"#,
+        )
+        .unwrap_err();
+        assert!(matches!(&err, Failure::Fatal(e) if e.to_string().contains("bad key")));
+        assert!(matches!(
+            reply_text(StatusCode::OK, "<html>"),
+            Err(Failure::Transient(_))
+        ));
+        let ok = r#"{"candidates":[{"content":{"parts":[{"text":"[]"}]}}]}"#;
+        assert_eq!(reply_text(StatusCode::OK, ok).unwrap(), "[]");
+    }
+
+    /// Real paid call for measuring; run by hand with `GEMINI_API_KEY` set:
+    /// `cargo test measure_real_suggest -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "calls the paid Gemini API"]
+    async fn measure_real_suggest() {
+        let key = std::env::var("GEMINI_API_KEY").expect("GEMINI_API_KEY");
+        let mut transcript = String::new();
+        for i in 0..20 {
+            transcript.push_str(&format!(
+                "Learner: yesterday I go to the shop and I buy some bread, it was very cheap number {i}\n\
+Tutor: Oh nice, what else did you buy there?\n"
+            ));
+        }
+        match suggest(&key, &transcript, &["hello"]).await {
+            Ok(cards) => eprintln!("measure: {} cards", cards.len()),
+            Err(e) => eprintln!("measure: failed: {e:#}"),
+        }
     }
 }
