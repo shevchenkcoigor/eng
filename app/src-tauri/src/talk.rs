@@ -4,6 +4,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, ipc::Channel};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::analysis;
 use crate::audio::Audio;
 use crate::gemini::{self, Output, Profile};
 use crate::{App, lock};
@@ -32,16 +33,22 @@ pub async fn run(
     stop: oneshot::Receiver<()>,
     events: Channel<TalkEvent>,
 ) {
-    let error = converse(&handle, &profile, stop, &events)
+    let session = chrono::Utc::now().timestamp_millis();
+    let error = converse(&handle, session, &profile, stop, &events)
         .await
         .err()
         .map(|e| format!("{e:#}"));
+    // The last line is saved. Mark the analysis pending before the UI hears that the talk ended,
+    // so an immediate read sees `pending`; the request itself runs in its own task.
+    let job = analysis::start(&handle, session);
     // Sending fails only when the window is already gone.
     let _ = events.send(TalkEvent::End { error });
+    analysis::spawn(handle, job.into_iter().collect());
 }
 
 async fn converse(
     handle: &AppHandle,
+    session: i64,
     profile: &Profile,
     stop: oneshot::Receiver<()>,
     events: &Channel<TalkEvent>,
@@ -56,7 +63,6 @@ async fn converse(
     let instruction = gemini::instruction(profile, &phrases);
     let (mic_tx, mic_rx) = mpsc::channel(MIC_QUEUE);
     let mut audio = Audio::start(mic_tx)?;
-    let session = chrono::Utc::now().timestamp_millis();
     let mut save_error = None;
     gemini::live(&key, &instruction, mic_rx, stop, |output| match output {
         Output::Audio(speech) => audio.play(&speech),

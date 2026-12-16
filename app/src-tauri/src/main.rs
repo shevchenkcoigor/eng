@@ -1,5 +1,6 @@
 //! Minimal spaced-repetition cards with local speech.
 
+mod analysis;
 mod audio;
 mod db;
 mod gemini;
@@ -12,8 +13,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use tauri::{AppHandle, Manager, State, ipc::Channel, ipc::Response};
 use tokio::sync::oneshot;
 
+use analysis::SuggestionsState;
 use db::{Db, Imported, Item, Queue};
-use gemini::{Profile, Suggestion};
+use gemini::Profile;
 use talk::TalkEvent;
 use tts::Tts;
 
@@ -23,6 +25,8 @@ struct App {
     root: PathBuf,
     db: Mutex<Db>,
     tts: Mutex<Tts>,
+    /// Sessions being analysed right now.
+    running: analysis::Running,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -73,21 +77,33 @@ fn speak(
         .map_err(text)
 }
 
+/// Reads the stored analysis of the latest talk; makes no network call.
 #[tauri::command]
-async fn suggest(app: State<'_, App>) -> Result<Vec<Suggestion>, String> {
-    // The database lock is released before the slow network request.
-    let (transcript, items) = {
+fn suggest(app: State<'_, App>) -> Result<SuggestionsState, String> {
+    analysis::read(&app.db).map_err(text)
+}
+
+/// Marks the latest talk `pending` and analyses it again in the background.
+#[tauri::command]
+fn reanalyse(handle: AppHandle, app: State<'_, App>) -> Result<(), String> {
+    // The talk `suggest` shows: the latest with a stored row, else the latest with learner lines.
+    let session = {
         let db = lock(&app.db);
-        (
-            db.last_transcript().map_err(text)?,
-            db.items().map_err(text)?,
-        )
-    };
-    let known: Vec<&str> = items.iter().map(Item::front).collect();
-    let key = gemini::api_key(&app.root).map_err(text)?;
-    gemini::suggest(&key, &transcript, &known)
-        .await
-        .map_err(text)
+        match db.latest_analysed().map_err(text)? {
+            Some(session) => Some(session),
+            None => db.latest_session().map_err(text)?,
+        }
+    }
+    .ok_or("Сначала поговори: в приложении ещё нет твоих реплик")?;
+    match analysis::prepare(&app.db, &app.running, session).map_err(text)? {
+        analysis::Prepared::Job(job) => analysis::spawn(handle, vec![job]),
+        // Already running: nothing to do.
+        analysis::Prepared::Busy => {}
+        analysis::Prepared::Short => {
+            return Err("В последнем разговоре слишком мало твоих реплик".to_owned());
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -134,11 +150,13 @@ fn main() {
                 root,
                 db: Mutex::new(db),
                 tts,
+                running: analysis::Running::default(),
             });
+            analysis::resume(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            queue, rate, import, items, delete, speak, suggest, start_talk, stop_talk
+            queue, rate, import, items, delete, speak, suggest, reanalyse, start_talk, stop_talk
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the Tauri application");

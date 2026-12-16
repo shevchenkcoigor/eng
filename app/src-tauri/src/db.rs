@@ -41,6 +41,45 @@ impl Item {
     }
 }
 
+/// Where the analysis of one conversation stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnalysisStatus {
+    /// There is nothing stored for the conversation.
+    None,
+    Pending,
+    Done,
+    Failed,
+}
+
+impl AnalysisStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pending => "pending",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        Ok(match value {
+            "pending" => Self::Pending,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            other => anyhow::bail!("unknown analysis status {other}"),
+        })
+    }
+}
+
+/// A stored analysis row; `result` is JSON text of the filtered cards.
+#[derive(Debug)]
+pub struct Analysis {
+    pub status: AnalysisStatus,
+    pub result: String,
+    pub error: Option<String>,
+}
+
 pub struct Db(Connection);
 
 impl Db {
@@ -113,21 +152,101 @@ impl Db {
         Ok(())
     }
 
-    /// The latest conversation in which the learner said something, one `role: text` per line.
-    pub fn last_transcript(&self) -> Result<String> {
+    /// The latest conversation in which the learner said something.
+    pub fn latest_session(&self) -> Result<Option<i64>> {
+        Ok(self.0.query_row(
+            "SELECT MAX(session_id) FROM messages WHERE role = 'learner'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The latest conversation that has a stored analysis, in any status.
+    pub fn latest_analysed(&self) -> Result<Option<i64>> {
+        Ok(self
+            .0
+            .query_row("SELECT MAX(session_id) FROM session_suggestions", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// How many lines the learner said in one conversation.
+    pub fn learner_lines(&self, session: i64) -> Result<usize> {
+        let count: i64 = self.0.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1 AND role = 'learner'",
+            [session],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count)?)
+    }
+
+    /// One conversation, one `role: text` per line.
+    pub fn transcript(&self, session: i64) -> Result<String> {
         let mut stmt = self.0.prepare(
-            "SELECT role || ': ' || text FROM messages
-             WHERE session_id = (SELECT MAX(session_id) FROM messages WHERE role = 'learner')
-             ORDER BY rowid",
+            "SELECT role || ': ' || text FROM messages WHERE session_id = ?1 ORDER BY rowid",
         )?;
         let lines = stmt
-            .query_map([], |r| r.get(0))?
+            .query_map([session], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
-        anyhow::ensure!(
-            !lines.is_empty(),
-            "Сначала поговори: в приложении ещё нет твоих реплик"
-        );
         Ok(lines.join("\n"))
+    }
+
+    /// Stores the analysis state of a session; `result` is the JSON of the filtered cards.
+    pub fn save_analysis(
+        &self,
+        session: i64,
+        status: AnalysisStatus,
+        result: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO session_suggestions (session_id, status, result, error, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_id) DO UPDATE SET
+               status = excluded.status, result = excluded.result,
+               error = excluded.error, updated_at = excluded.updated_at",
+            params![
+                session,
+                status.as_str(),
+                result,
+                error,
+                Utc::now().timestamp_millis()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn analysis(&self, session: i64) -> Result<Option<Analysis>> {
+        let row = self.0.query_row(
+            "SELECT status, result, error FROM session_suggestions WHERE session_id = ?1",
+            [session],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        );
+        match row {
+            Ok((status, result, error)) => Ok(Some(Analysis {
+                status: AnalysisStatus::parse(&status)?,
+                result,
+                error,
+            })),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Sessions whose analysis was interrupted, oldest first.
+    pub fn pending_sessions(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.0.prepare(
+            "SELECT session_id FROM session_suggestions WHERE status = 'pending' ORDER BY session_id",
+        )?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
@@ -276,6 +395,15 @@ const MIGRATIONS: &[&str] = &[
      );
      ALTER TABLE messages ADD COLUMN session_ref INTEGER REFERENCES sessions(id);
      CREATE INDEX messages_session_ref ON messages(session_ref);",
+    // 3: the stored result of analysing one talk. `session_id` is `messages.session_id`
+    // (not unique there, so no foreign key); `result` is JSON text of the filtered cards.
+    "CREATE TABLE session_suggestions (
+       session_id INTEGER PRIMARY KEY,
+       status TEXT NOT NULL CHECK (status IN ('pending', 'done', 'failed')),
+       result TEXT NOT NULL DEFAULT '[]',
+       error TEXT,
+       updated_at INTEGER NOT NULL
+     );",
 ];
 
 /// Tables whose row counts must not shrink during a migration (the log is append-only).
@@ -568,7 +696,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!((reviews, elapsed), (4, 0));
-        assert_eq!(db.last_transcript().unwrap(), "learner: hi");
+        assert_eq!(db.transcript(7).unwrap(), "learner: hi");
+        assert_eq!(db.latest_session().unwrap(), Some(7));
         let link: Option<i64> =
             db.0.query_row("SELECT session_ref FROM messages", [], |r| r.get(0))
                 .unwrap();
@@ -610,6 +739,52 @@ mod tests {
         .unwrap();
         drop(conn);
         assert!(Db::open(&file.0).is_err());
+    }
+
+    #[test]
+    fn migration_3_adds_the_table_and_keeps_data() {
+        let file = TempDb::new();
+        old_schema(&file.0);
+        {
+            // A database already at version 2, as released before this table existed.
+            let conn = Connection::open(&file.0).unwrap();
+            conn.execute_batch(MIGRATIONS[1]).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+        }
+        let db = Db::open(&file.0).unwrap();
+        assert_eq!(version(&db), latest());
+        assert_eq!(db.items().unwrap().len(), 2);
+        assert_eq!(db.transcript(7).unwrap(), "learner: hi");
+        db.save_analysis(7, AnalysisStatus::Done, "[]", None)
+            .unwrap();
+        assert_eq!(
+            db.analysis(7).unwrap().unwrap().status,
+            AnalysisStatus::Done
+        );
+        let bad = db.0.execute(
+            "INSERT INTO session_suggestions (session_id, status, updated_at) VALUES (8, 'bogus', 1)",
+            [],
+        );
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn analysis_row_is_replaced_and_pending_listed() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        db.save_analysis(1, AnalysisStatus::Pending, "[]", None)
+            .unwrap();
+        db.save_analysis(2, AnalysisStatus::Pending, "[]", None)
+            .unwrap();
+        db.save_analysis(2, AnalysisStatus::Failed, "[]", Some("boom"))
+            .unwrap();
+        assert_eq!(db.pending_sessions().unwrap(), [1]);
+        let row = db.analysis(2).unwrap().unwrap();
+        assert_eq!(
+            (row.status, row.error.as_deref()),
+            (AnalysisStatus::Failed, Some("boom"))
+        );
+        assert!(db.analysis(3).unwrap().is_none());
     }
 
     #[test]

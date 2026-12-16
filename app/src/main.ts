@@ -147,8 +147,10 @@ async function toggleTalk(interview: boolean): Promise<void> {
     const events = new Channel<TalkEvent>();
     events.onmessage = onTalk;
     $("chat").replaceChildren();
+    stopPolling();
     $("suggestions").replaceChildren();
     $("accept").hidden = true;
+    $("reanalyse").hidden = true;
     $("error").textContent = "";
     setTalking(true);
     $("talk-status").textContent = "Идёт разговор. ИИ поздоровается первым.";
@@ -164,36 +166,104 @@ $("talk-toggle").onclick = () => { $("talk-toggle").blur(); void toggleTalk(fals
 $("interview").onclick = () => { $("interview").blur(); void toggleTalk(true); };
 
 interface Suggestion { front: string; back: string; context: string }
-let suggestions: Suggestion[] = [];
+interface SuggestResult {
+  status: "none" | "pending" | "done" | "failed";
+  cards: Suggestion[];
+  error: string | null;
+}
 
-$<HTMLButtonElement>("suggest").onclick = async () => {
-  const button = $<HTMLButtonElement>("suggest");
-  button.disabled = true;
-  $("accept").hidden = true;
-  $("suggestions").replaceChildren();
-  $("talk-status").textContent = "Разбираю разговор…";
+const POLL_MS = 2000;
+const MAX_POLLS = 90;
+let suggestions: Suggestion[] = [];
+let pollTimer: number | undefined;
+// Bumped by every stop and every new load, so a response from an older request is ignored.
+let pollToken = 0;
+
+function stopPolling(): void {
+  pollToken++;
+  window.clearTimeout(pollTimer);
+  pollTimer = undefined;
+}
+
+function renderSuggestions(result: SuggestResult): void {
+  suggestions = result.status === "done" ? result.cards : [];
+  $("suggestions").replaceChildren(...suggestions.map((s) => {
+    const row = document.createElement("li");
+    const label = document.createElement("label");
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    check.checked = true;
+    const info = document.createElement("span");
+    info.textContent = `${s.back} — ${s.front} (${s.context})`;
+    label.append(check, " ", info);
+    row.append(label);
+    return row;
+  }));
+  $("accept").hidden = suggestions.length === 0;
+  $("reanalyse").hidden = result.status !== "done" && result.status !== "failed";
+  $("error").textContent = "";
+  switch (result.status) {
+    case "pending":
+      $("talk-status").textContent = "Анализ разговора идёт…";
+      break;
+    case "done":
+      $("talk-status").textContent = suggestions.length ? "Сними галочки с лишних:" : "Новых карточек не нашлось";
+      break;
+    case "failed":
+      $("talk-status").textContent = "";
+      $("error").textContent = result.error ?? "Не удалось проанализировать разговор";
+      break;
+    case "none":
+      $("talk-status").textContent = "Пока нечего показывать: нужен достаточно длинный разговор";
+      break;
+    default:
+      break;
+  }
+}
+
+/** Reads the stored analysis; while it is pending, asks again every POLL_MS, up to MAX_POLLS times. */
+async function loadSuggestions(polls = 0): Promise<void> {
+  stopPolling();
+  const token = pollToken;
   try {
-    suggestions = await invoke<Suggestion[]>("suggest");
-    $("suggestions").replaceChildren(...suggestions.map((s) => {
-      const row = document.createElement("li");
-      const label = document.createElement("label");
-      const check = document.createElement("input");
-      check.type = "checkbox";
-      check.checked = true;
-      const info = document.createElement("span");
-      info.textContent = `${s.back} — ${s.front} (${s.context})`;
-      label.append(check, " ", info);
-      row.append(label);
-      return row;
-    }));
-    $("accept").hidden = suggestions.length === 0;
-    $("talk-status").textContent = suggestions.length ? "Сними галочки с лишних:" : "Новых карточек не нашлось";
-    $("error").textContent = "";
+    const result = await invoke<SuggestResult>("suggest");
+    if (token !== pollToken) return;
+    renderSuggestions(result);
+    if (result.status !== "pending") return;
+    if (polls >= MAX_POLLS) {
+      $("talk-status").textContent = "Анализ идёт слишком долго, попробуй позже";
+      $("reanalyse").hidden = false;
+      return;
+    }
+    pollTimer = window.setTimeout(() => {
+      if (token !== pollToken) return;
+      void loadSuggestions(polls + 1).catch(fail);
+    }, POLL_MS);
   } catch (error) {
+    if (token !== pollToken) return;
     $("talk-status").textContent = "";
     fail(error);
+  }
+}
+
+$<HTMLButtonElement>("suggest").onclick = () => {
+  $("accept").hidden = true;
+  $("reanalyse").hidden = true;
+  $("suggestions").replaceChildren();
+  void loadSuggestions();
+};
+
+$<HTMLButtonElement>("reanalyse").onclick = async () => {
+  const button = $<HTMLButtonElement>("reanalyse");
+  button.disabled = true;
+  stopPolling();
+  try {
+    await invoke("reanalyse");
+    await loadSuggestions();
+  } catch (error) {
+    fail(error);
   } finally {
-    button.disabled = talking;
+    button.disabled = false;
   }
 };
 
@@ -218,6 +288,7 @@ $("accept").onclick = async () => {
 for (const tab of document.querySelectorAll<HTMLButtonElement>("nav button")) {
   tab.onclick = () => {
     tab.blur();
+    stopPolling();
     document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b === tab));
     document.querySelectorAll<HTMLElement>("main section").forEach((s) => { s.hidden = s.id !== tab.dataset.tab; });
     if (tab.dataset.tab === "review") next().catch(fail);
