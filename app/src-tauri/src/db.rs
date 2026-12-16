@@ -1,6 +1,7 @@
 //! SQLite storage: cards plus an append-only review log. FSRS state is replayed from the log.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -47,6 +48,10 @@ impl Db {
         let mut conn =
             Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let from = schema_version(&conn)?;
+        if from < latest_version() && has_tables(&conn)? {
+            backup(&conn, path, from, Utc::now()).context("backup before migration")?;
+        }
         migrate(&mut conn, MIGRATIONS)?;
         Ok(Self(conn))
     }
@@ -222,7 +227,8 @@ impl Db {
 }
 
 /// Schema migrations in order; `PRAGMA user_version` holds how many have been applied.
-/// Append only: a released migration is never edited. Each one runs in its own transaction.
+/// Append only: a released migration is never edited. All pending ones run in one transaction.
+/// A step must not contain `VACUUM` or `PRAGMA foreign_keys`, which cannot run in a transaction.
 const MIGRATIONS: &[&str] = &[
     // 1: the original schema. Databases created before versioning already have it.
     "CREATE TABLE IF NOT EXISTS items (
@@ -272,27 +278,167 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX messages_session_ref ON messages(session_ref);",
 ];
 
-/// Brings the database up to the latest schema. Safe to call on every open.
-/// The version is read inside each step's immediate transaction, so two instances starting
-/// together cannot apply the same step twice.
-fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<()> {
-    for (i, sql) in steps.iter().enumerate() {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let applied =
-            usize::try_from(tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?)?;
-        anyhow::ensure!(
-            applied <= steps.len(),
-            "database schema version {applied} is newer than this app supports ({})",
-            steps.len()
-        );
-        if applied > i {
+/// Tables whose row counts must not shrink during a migration (the log is append-only).
+const GUARDED_TABLES: [&str; 2] = ["items", "review_log"];
+
+/// How many backups of one database file are kept.
+const BACKUPS_KEPT: usize = 3;
+
+/// Backup timestamp format: fixed width, so names sort by time.
+const STAMP_FORMAT: &str = "%Y%m%d%H%M%S%3f";
+
+fn latest_version() -> i64 {
+    i64::try_from(MIGRATIONS.len()).expect("migration count fits in i64")
+}
+
+fn schema_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+}
+
+/// True when the file already holds at least one table, so there is data worth a backup.
+fn has_tables(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Copies the database next to `path` as `<name>.bak-v<from>-<timestamp>` with `VACUUM INTO`
+/// and deletes all but the newest [`BACKUPS_KEPT`] backups of this database.
+///
+/// # Errors
+///
+/// Returns an error when the copy cannot be written; the caller must not migrate then.
+/// A failure to delete an old backup is ignored.
+fn backup(conn: &Connection, path: &Path, from: i64, now: DateTime<Utc>) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .with_context(|| format!("bad database path {}", path.display()))?;
+    let target = path.with_file_name(format!("{name}.bak-v{from}-{}", now.format(STAMP_FORMAT)));
+    if let Err(e) = conn.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()]) {
+        // A partial copy must never count as a backup.
+        let _ = std::fs::remove_file(&target);
+        return Err(e).with_context(|| format!("copy to {}", target.display()));
+    }
+
+    let prefix = format!("{name}.bak-v");
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let mut found: Vec<(String, PathBuf)> = std::fs::read_dir(dir.unwrap_or(Path::new(".")))?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let file = e.file_name().into_string().ok()?;
+            let (version, stamp) = file.strip_prefix(&prefix)?.split_once('-')?;
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            (digits(version) && digits(stamp) && e.path() != target)
+                .then(|| (stamp.to_owned(), e.path()))
+        })
+        .collect();
+    found.sort();
+    // The backup just made counts toward the limit and is never deleted.
+    let excess = found.len().saturating_sub(BACKUPS_KEPT - 1);
+    for (_, old) in found.into_iter().take(excess) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(target)
+}
+
+/// Row count of `table`, or `None` when the table does not exist yet.
+fn row_count(conn: &Connection, table: &str) -> Result<Option<i64>> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    Ok(Some(conn.query_row(
+        &format!("SELECT COUNT(*) FROM {table}"),
+        [],
+        |r| r.get(0),
+    )?))
+}
+
+/// A foreign key violation as reported by `PRAGMA foreign_key_check`: table, rowid, parent, key id.
+type Violation = (String, Option<i64>, String, i64);
+
+fn violations(conn: &Connection) -> Result<HashSet<Violation>> {
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// What the database looked like before the migration.
+struct Snapshot {
+    counts: Vec<Option<i64>>,
+    violations: HashSet<Violation>,
+}
+
+fn snapshot(conn: &Connection) -> Result<Snapshot> {
+    Ok(Snapshot {
+        counts: GUARDED_TABLES
+            .iter()
+            .map(|t| row_count(conn, t))
+            .collect::<Result<_>>()?,
+        violations: violations(conn)?,
+    })
+}
+
+/// Fails unless the database is intact, the migration added no foreign key violation
+/// (ones that already existed do not block it) and no guarded table lost rows.
+fn verify(conn: &Connection, before: &Snapshot) -> Result<()> {
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    anyhow::ensure!(integrity == "ok", "integrity_check failed: {integrity}");
+    let mut added: Vec<String> = violations(conn)?
+        .difference(&before.violations)
+        .map(|(table, rowid, parent, _)| match rowid {
+            Some(id) => format!("{table} rowid {id} -> {parent}"),
+            None => format!("{table} -> {parent}"),
+        })
+        .collect();
+    added.sort();
+    anyhow::ensure!(
+        added.is_empty(),
+        "foreign_key_check: new violations: {}",
+        added.join(", ")
+    );
+    for (table, was) in GUARDED_TABLES.iter().zip(&before.counts) {
+        let (Some(was), Some(now)) = (was, row_count(conn, table)?) else {
             continue;
-        }
+        };
+        anyhow::ensure!(
+            now >= *was,
+            "table {table} lost rows during migration ({was} -> {now})"
+        );
+    }
+    Ok(())
+}
+
+/// Brings the database up to the latest schema. Safe to call on every open.
+/// All pending steps run in one immediate transaction, and the version is read inside it,
+/// so two instances starting together cannot apply the same step twice. Before COMMIT the
+/// result is verified; on any failure everything is rolled back and the error says what failed.
+fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let applied = usize::try_from(schema_version(&tx)?)?;
+    anyhow::ensure!(
+        applied <= steps.len(),
+        "database schema version {applied} is newer than this app supports ({})",
+        steps.len()
+    );
+    if applied == steps.len() {
+        return Ok(());
+    }
+    let before = snapshot(&tx)?;
+    for (i, sql) in steps.iter().enumerate().skip(applied) {
         tx.execute_batch(sql)
             .with_context(|| format!("migration {}", i + 1))?;
-        tx.pragma_update(None, "user_version", i64::try_from(i + 1)?)?;
-        tx.commit()?;
     }
+    tx.pragma_update(None, "user_version", i64::try_from(steps.len())?)?;
+    verify(&tx, &before).context("migration verification")?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -484,27 +630,204 @@ mod tests {
         assert!(updated >= created);
     }
 
+    fn user_version(conn: &Connection) -> i64 {
+        schema_version(conn).unwrap()
+    }
+
     #[test]
-    fn failed_step_rolls_back_and_keeps_version() {
+    fn failed_step_rolls_back_all_steps() {
         let file = TempDb::new();
         let mut conn = Connection::open(&file.0).unwrap();
         let steps = [
             "CREATE TABLE t (a INTEGER);",
             "ALTER TABLE t ADD COLUMN b INTEGER; SELECT * FROM missing_table_xyz;",
+            "CREATE TABLE u (a INTEGER);",
         ];
-        assert!(migrate(&mut conn, &steps).is_err());
-        let version: i64 = conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
+        let err = migrate(&mut conn, &steps).unwrap_err();
+        assert!(format!("{err:#}").contains("migration 2"), "{err:#}");
+        assert_eq!(user_version(&conn), 0);
+        let tables: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 1);
-        let has_b: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('t') WHERE name = 'b'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(has_b, 0);
+        assert_eq!(tables, 0);
+    }
+
+    #[test]
+    fn step_deleting_log_rows_is_rolled_back() {
+        let file = TempDb::new();
+        old_schema(&file.0);
+        let mut conn = Connection::open(&file.0).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let steps = [MIGRATIONS[0], "DELETE FROM review_log WHERE rating = 1;"];
+        let err = migrate(&mut conn, &steps).unwrap_err();
+        assert!(format!("{err:#}").contains("review_log"), "{err:#}");
+        assert_eq!(user_version(&conn), 0);
+        assert_eq!(row_count(&conn, "review_log").unwrap(), Some(4));
+    }
+
+    #[test]
+    fn foreign_key_violation_is_rolled_back() {
+        let file = TempDb::new();
+        let mut conn = Connection::open(&file.0).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        let steps = [
+            "CREATE TABLE p (id INTEGER PRIMARY KEY);
+             CREATE TABLE c (p INTEGER REFERENCES p(id));",
+            "INSERT INTO c VALUES (99);",
+        ];
+        let err = migrate(&mut conn, &steps).unwrap_err();
+        assert!(format!("{err:#}").contains("foreign_key_check"), "{err:#}");
+        assert_eq!(user_version(&conn), 0);
+    }
+
+    fn backups(dir: &Path, name: &str) -> Vec<String> {
+        let mut found: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|f| f.starts_with(&format!("{name}.bak-v")))
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// A directory in the temp location, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("eng-cards-dir-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn open_backs_up_old_database() {
+        let dir = TempDir::new();
+        let path = dir.0.join("cards.db");
+        old_schema(&path);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(version(&db), latest());
+        let found = backups(&dir.0, "cards.db");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("cards.db.bak-v0-"));
+        let copy = Connection::open(dir.0.join(&found[0])).unwrap();
+        assert_eq!(user_version(&copy), 0);
+        assert_eq!(row_count(&copy, "review_log").unwrap(), Some(4));
+        assert_eq!(row_count(&copy, "items").unwrap(), Some(2));
+    }
+
+    #[test]
+    fn no_backup_for_fresh_or_current_database() {
+        let dir = TempDir::new();
+        let path = dir.0.join("cards.db");
+        drop(Db::open(&path).unwrap());
+        assert!(backups(&dir.0, "cards.db").is_empty());
+        drop(Db::open(&path).unwrap());
+        assert!(backups(&dir.0, "cards.db").is_empty());
+    }
+
+    #[test]
+    fn backup_keeps_three_newest_of_this_database_only() {
+        let dir = TempDir::new();
+        let path = dir.0.join("cards.db");
+        old_schema(&path);
+        let conn = Connection::open(&path).unwrap();
+        let other = dir.0.join("cards.db.bak-v1-20200101000000000.txt");
+        std::fs::write(&other, "x").unwrap();
+        let other_db = dir.0.join("other.db.bak-v1-20200101000000000");
+        std::fs::write(&other_db, "x").unwrap();
+        let t = |s: i64| DateTime::from_timestamp(1_700_000_000 + s, 0).unwrap();
+        for s in 0..5 {
+            backup(&conn, &path, 1 + s % 2, t(s)).unwrap();
+        }
+        let found = backups(&dir.0, "cards.db");
+        let mut expected: Vec<String> = (2..5)
+            .map(|s| format!("cards.db.bak-v{}-{}", 1 + s % 2, t(s).format(STAMP_FORMAT)))
+            .chain(["cards.db.bak-v1-20200101000000000.txt".to_owned()])
+            .collect();
+        expected.sort();
+        assert_eq!(found, expected);
+        assert!(other.exists() && other_db.exists());
+    }
+
+    #[test]
+    fn new_backup_survives_rotation_when_clock_stepped_back() {
+        let dir = TempDir::new();
+        let path = dir.0.join("cards.db");
+        old_schema(&path);
+        let conn = Connection::open(&path).unwrap();
+        for stamp in [
+            "20300101000000000",
+            "20300102000000000",
+            "20300103000000000",
+        ] {
+            std::fs::write(dir.0.join(format!("cards.db.bak-v1-{stamp}")), "x").unwrap();
+        }
+        let made = backup(
+            &conn,
+            &path,
+            1,
+            DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        )
+        .unwrap();
+        assert!(made.exists());
+        assert_eq!(backups(&dir.0, "cards.db").len(), 3);
+    }
+
+    #[test]
+    fn existing_orphan_does_not_block_but_new_one_does() {
+        let file = TempDb::new();
+        let mut conn = Connection::open(&file.0).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE p (id INTEGER PRIMARY KEY);
+             CREATE TABLE c (p INTEGER REFERENCES p(id));
+             INSERT INTO c VALUES (98);",
+        )
+        .unwrap();
+        // version 0 with a legacy orphan: the first step must pass
+        migrate(&mut conn, &["ALTER TABLE c ADD COLUMN x INTEGER;"]).unwrap();
+        assert_eq!(user_version(&conn), 1);
+        let err = migrate(&mut conn, &["", "INSERT INTO c (p) VALUES (99);"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("c rowid 2 -> p"), "{msg}");
+        assert_eq!(user_version(&conn), 1);
+        assert_eq!(row_count(&conn, "c").unwrap(), Some(1));
+    }
+
+    #[test]
+    fn failed_backup_stops_migration() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (a);").unwrap();
+        let missing = std::env::temp_dir()
+            .join(format!("eng-missing-{}", uuid::Uuid::new_v4()))
+            .join("cards.db");
+        assert!(backup(&conn, &missing, 0, Utc::now()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_does_not_migrate_when_backup_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let path = dir.0.join("cards.db");
+        old_schema(&path);
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = Db::open(&path);
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = format!("{:#}", result.err().expect("open must fail"));
+        assert!(err.contains("backup"), "{err}");
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(user_version(&conn), 0);
     }
 
     #[test]
