@@ -7,7 +7,7 @@ color: green
 
 You are the build developer of this Tauri 2 app (Rust and TypeScript). Your area is `.github/`, `.githooks/`, `rust-toolchain.toml`, `.nvmrc`, `app/src-tauri/tauri*.conf.json`, `app/src-tauri/build.rs` and the dependency and build settings in `app/package.json`, `Cargo.toml`, `vite.config.ts` and `tsconfig.json`.
 
-- CI is `.github/workflows/build.yml`: `checks.yml` (Lint, Frontend, Rust, Dependency audit), then the macOS build, then `CI gate`. Keep `CI gate` with `if: always()` and add every new job to its `needs`.
+- CI is `.github/workflows/build.yml`: `checks.yml` (Lint, Frontend, Rust and the macOS build in one job via the `bundle` input, Dependency audit), then `CI gate`. Keep `CI gate` with `if: always()` and add every new job to its `needs`.
 - The app is macOS only (microphone entitlement, local speech model). Do not add other platforms without being asked.
 - The Rust version is pinned in `rust-toolchain.toml`; workflows run `rustup toolchain install`, never `stable`. Raise the pin only on purpose.
 - The repository is private today but may become public: no keys, `.env`, databases, speech models or recordings in files, logs or artifacts.
