@@ -20,7 +20,7 @@ cd app && npm run fix                  # automatic fixes: cargo clippy --fix and
 
 Tauri embeds `app/dist/` at compile time: in a fresh worktree run `npm ci && npm run build` in `app` before `cargo clippy` or `cargo test`.
 
-`.githooks/pre-commit` only checks `cargo fmt` for staged Rust files and changes nothing; `.githooks/pre-push` blocks pushes to `main`. Enable once per clone: `git config core.hooksPath .githooks`. CI (`.github/workflows/`) runs the full set on every pull request, so run the checks locally only for faster feedback.
+`.githooks/pre-commit` only checks `cargo fmt` for staged Rust files and runs `gitleaks` on the staged changes (skipped if not installed; `brew install gitleaks`), and changes nothing; `.githooks/pre-push` blocks pushes to `main`. Enable once per clone: `git config core.hooksPath .githooks`. CI (`.github/workflows/`) runs the full set on every pull request, so run the checks locally only for faster feedback.
 
 ## Architecture
 
@@ -54,6 +54,6 @@ The project root is baked in at build time (`CARGO_MANIFEST_DIR`), where `.env`,
   3. `gh pr create` into `main`; the body has `Closes #N`.
   4. Enable auto-merge (`gh pr merge --auto --merge`); `main` takes pull requests through a merge queue, so this only queues the PR: wait for `MERGED`. The required check is `CI gate` (it needs `Checks` and `Build`). Never merge a red pull request, bypass a check or change the protection to get around one. A failed check is fixed in the same worktree and pushed again.
   5. After the pull request shows `MERGED`: update local `main`, remove the worktree and the local branch.
-- CI: `build.yml` runs `checks.yml` (Lint, Frontend, Rust on macOS, Dependency audit), then the macOS build, then `CI gate`, the one check that must pass. A new job is added to the `needs` of `CI gate`. `checks.yml` is a reusable workflow, so a release workflow can call it later.
+- CI: `build.yml` runs `checks.yml` (Lint, Frontend, Rust on macOS, Dependency audit, Secrets: gitleaks over the full history), then the macOS build, then `CI gate`, the one check that must pass. A new job is added to the `needs` of `CI gate`. `checks.yml` is a reusable workflow, so a release workflow can call it later.
 - Dependabot (`.github/dependabot.yml`) opens weekly grouped updates for npm, cargo and GitHub Actions.
 - After committing a code change, rebuild and reopen the app from the worktree: `cd app && npm run tauri -- build --bundles app`, then `open -n "app/src-tauri/target/release/bundle/macos/Eng Cards.app"`.
