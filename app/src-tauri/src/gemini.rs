@@ -261,6 +261,12 @@ pub struct Suggestion {
     kind: Kind,
 }
 
+impl Suggestion {
+    pub fn front(&self) -> &str {
+        &self.front
+    }
+}
+
 /// One item of the model reply, with the facts the filter needs.
 #[derive(Debug, Deserialize)]
 struct Candidate {
