@@ -111,7 +111,15 @@ function onTalk(event: TalkEvent): void {
     setTalking(false);
     open.clear();
     $("talk-status").textContent = "Разговор окончен";
-    if (event.error) fail(event.error);
+    if (event.error) {
+      // Intended: the error text stays visible and is not overwritten by the analysis status;
+      // the learner can still press "Разобрать разговор" to read it.
+      fail(event.error);
+      return;
+    }
+    // The backend starts the analysis by itself; show its status without a button press.
+    // Skipped when the learner has left the talk tab, so nothing polls or writes in the background.
+    if (!$("talk").hidden) loadSuggestions().catch(fail);
     return;
   }
   let line = open.get(event.role);
@@ -173,6 +181,7 @@ interface SuggestResult {
 }
 
 const POLL_MS = 2000;
+// 90 x 2 s = 180 s; the backend worst case is 2 x 60 s + 5 s = 125 s, so the UI waits longer than it.
 const MAX_POLLS = 90;
 let suggestions: Suggestion[] = [];
 let pollTimer: number | undefined;
