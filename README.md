@@ -17,6 +17,22 @@ Storage: SQLite (`cards.db` in the app data folder). The review log is append-on
 replayed from it. Speech: Kokoro through ONNX, fully local; generated WAV files are cached on disk.
 On the first start an empty database is filled from `anki_words.txt` (an Anki export, fields separated by `;`).
 
+## Резервная копия и восстановление базы
+
+Перед миграцией схемы (когда в `cards.db` есть данные и версия схемы ниже последней) приложение рядом с базой
+делает копию `cards.db.bak-v<версия>-<время>` через `VACUUM INTO` и хранит три последние. Все шаги миграции
+выполняются в одной транзакции и проверяются (`integrity_check`, `foreign_key_check`, число карточек и записей
+журнала не уменьшилось); при ошибке база остаётся как была, а приложение не запускается.
+
+Файлы копий содержат все карточки, поэтому не клади их в общую или синхронизируемую папку.
+
+Ручное восстановление:
+
+1. Закрой приложение.
+2. Перенеси испорченный `cards.db` в сторону (не удаляй его), например `mv cards.db cards.db.broken`.
+3. Скопируй нужный `cards.db.bak-v*` поверх `cards.db`: `cp cards.db.bak-v1-20261216103000000 cards.db`.
+4. Запусти ту версию приложения, которая была до этой миграции.
+
 ## Requirements
 
 - macOS. The app is built and checked there; the microphone permission is set in `Info.plist` and `Entitlements.plist`.
