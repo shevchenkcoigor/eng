@@ -1,6 +1,7 @@
 //! Minimal spaced-repetition cards with local speech.
 
 mod analysis;
+mod assets;
 mod audio;
 mod db;
 mod gemini;
@@ -22,7 +23,8 @@ use tts::Tts;
 struct App {
     /// Stops the running conversation.
     talk: Mutex<Option<oneshot::Sender<()>>>,
-    root: PathBuf,
+    /// Where `.env` is looked for, best first.
+    dirs: Vec<PathBuf>,
     db: Mutex<Db>,
     tts: Mutex<Tts>,
     /// Sessions being analysed right now.
@@ -134,7 +136,7 @@ fn stop_talk(app: State<'_, App>) {
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            // Personal local build: the speech model and `.env` live in the project folder.
+            // Assets come from the app data directory; the project root is a development fallback.
             let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
             let data = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data)?;
@@ -144,10 +146,14 @@ fn main() {
             {
                 db.import(&seed)?;
             }
-            let tts = Mutex::new(Tts::new(root.join("models/kokoro"), data.join("tts")));
+            let dirs = assets::search_dirs(&data, &root);
+            let tts = Mutex::new(Tts::new(
+                assets::candidates(&dirs, "models/kokoro"),
+                data.join("tts"),
+            ));
             app.manage(App {
                 talk: Mutex::default(),
-                root,
+                dirs,
                 db: Mutex::new(db),
                 tts,
                 running: analysis::Running::default(),

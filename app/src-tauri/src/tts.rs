@@ -7,15 +7,17 @@ use loqui_g2p::OovFallback;
 use loqui_kokoro::{Blend, Device, Kokoro, KokoroModel, SAMPLE_RATE};
 use sha2::{Digest, Sha256};
 
+use crate::assets;
+
 pub struct Tts {
-    /// Holds `model.onnx` and `voices/`.
-    models: PathBuf,
+    /// Candidate directories for `model.onnx` and `voices/`, best first.
+    models: Vec<PathBuf>,
     cache: PathBuf,
     kokoro: Option<Kokoro>,
 }
 
 impl Tts {
-    pub fn new(models: PathBuf, cache: PathBuf) -> Self {
+    pub fn new(models: Vec<PathBuf>, cache: PathBuf) -> Self {
         Self {
             models,
             cache,
@@ -34,13 +36,15 @@ impl Tts {
         let kokoro = match &mut self.kokoro {
             Some(kokoro) => kokoro,
             empty => {
-                let model = KokoroModel::load(&self.models.join("model.onnx"), Device::Cpu, None)
-                    .context("не найдена модель озвучки в models/kokoro")?;
-                empty.insert(Kokoro::new(
-                    model,
-                    self.models.join("voices"),
-                    OovFallback::Neural,
-                ))
+                let dir = assets::first_with(&self.models, "model.onnx").with_context(|| {
+                    format!(
+                        "не найдена модель озвучки (искали: {})",
+                        assets::listed(&self.models)
+                    )
+                })?;
+                let model = KokoroModel::load(&dir.join("model.onnx"), Device::Cpu, None)
+                    .with_context(|| format!("не удалось загрузить модель из {}", dir.display()))?;
+                empty.insert(Kokoro::new(model, dir.join("voices"), OovFallback::Neural))
             }
         };
         let voice: Blend = voice.parse()?;
