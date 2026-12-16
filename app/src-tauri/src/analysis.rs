@@ -195,11 +195,11 @@ pub fn read(db: &Mutex<Db>) -> Result<SuggestionsState> {
 
 /// The real model: the paid text model through the Gemini API.
 async fn ask_gemini(
-    root: std::path::PathBuf,
+    dirs: Vec<std::path::PathBuf>,
     transcript: String,
     known: Vec<String>,
 ) -> Result<Vec<Suggestion>> {
-    let key = gemini::api_key(&root)?;
+    let key = gemini::api_key(&dirs)?;
     let known: Vec<&str> = known.iter().map(String::as_str).collect();
     gemini::suggest(&key, &transcript, &known).await
 }
@@ -211,7 +211,7 @@ pub fn spawn(handle: AppHandle, jobs: Vec<Job>) {
     }
     tauri::async_runtime::spawn(async move {
         let app = handle.state::<App>();
-        let model = |transcript, known| ask_gemini(app.root.clone(), transcript, known);
+        let model = |transcript, known| ask_gemini(app.dirs.clone(), transcript, known);
         complete_all(&app.db, jobs, model).await;
     });
 }

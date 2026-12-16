@@ -26,12 +26,12 @@ Tauri embeds `app/dist/` at compile time: in a fresh worktree run `npm ci && npm
 
 - `src-tauri/src/main.rs`: the Tauri commands (`queue`, `rate`, `import`, `items`, `delete`, `speak`, `suggest`, `start_talk`, `stop_talk`) and app setup. Commands stay thin: lock state, call a module, map the error to a `String`. A new command is also added to `generate_handler!`.
 - `db.rs`: SQLite. Cards plus an append-only review log; FSRS state (`rs-fsrs`) is replayed from the log. `import` takes `front;back;context` lines, an existing front keeps its history.
-- `tts.rs`: local Kokoro (`loqui-kokoro`), model loaded on first use, WAV results cached on disk by hash of voice, speed and text. Expects `models/kokoro/model.onnx` and `models/kokoro/voices/`.
-- `gemini.rs`: the Live session over WebSocket (system instruction built from the learner `Profile` and the due cards) and `suggest`, which makes new cards from a transcript. The key is `GEMINI_API_KEY` from the environment or `.env`.
+- `tts.rs`: local Kokoro (`loqui-kokoro`), model loaded on first use, WAV results cached on disk by hash of voice, speed and text. Expects `models/kokoro/model.onnx` and `models/kokoro/voices/` in the app data directory, then in the project root.
+- `gemini.rs`: the Live session over WebSocket (system instruction built from the learner `Profile` and the due cards) and `suggest`, which makes new cards from a transcript. The key is `GEMINI_API_KEY` from the environment, then `.env` in the app data directory, then `.env` in the project root.
 - `talk.rs`, `audio.rs`: one conversation: microphone and speaker with `cpal`, resampling, events to the UI over a Tauri `Channel`.
 - `src/main.ts`: the whole UI. It renders state and calls commands with `invoke`; settings live in `localStorage`.
 
-The project root is baked in at build time (`CARGO_MANIFEST_DIR`), where `.env`, `models/` and the seed `anki_words.txt` are read from. The database is in the app data directory (`cards.db`).
+`.env` and `models/` are looked up in the app data directory first (`~/Library/Application Support/local.eng.cards/`, next to `cards.db`), so a build from a worktree needs no copies. The project root (baked in at build time via `CARGO_MANIFEST_DIR`) is only a development fallback for them and the place of the seed `anki_words.txt`. `assets.rs` holds the lookup order.
 
 ## Subagents
 

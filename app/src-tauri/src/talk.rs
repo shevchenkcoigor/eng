@@ -54,7 +54,7 @@ async fn converse(
     events: &Channel<TalkEvent>,
 ) -> anyhow::Result<()> {
     let app = handle.state::<App>();
-    let key = gemini::api_key(&app.root)?;
+    let key = gemini::api_key(&app.dirs)?;
     let phrases = if profile.cards {
         lock(&app.db).due_phrases(CARDS_PER_TALK)?
     } else {

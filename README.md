@@ -38,16 +38,18 @@ On the first start an empty database is filled from `anki_words.txt` (an Anki ex
 - macOS. The app is built and checked there; the microphone permission is set in `Info.plist` and `Entitlements.plist`.
 - Rust: the version is pinned in `rust-toolchain.toml`, `rustup` installs it by itself.
 - Node.js: the version is in `.nvmrc`.
-- A Gemini API key in `.env` at the repository root (the file is not in git):
+- Ключ Gemini API: переменная окружения `GEMINI_API_KEY` или файл `.env` в папке данных приложения
+  (`~/Library/Application Support/local.eng.cards/.env`; запасной вариант для разработки: `.env` в корне репозитория, его нет в git):
 
   ```
   GEMINI_API_KEY=...
   ```
 
-- The Kokoro model in `models/kokoro/` (not in git): `model.onnx` and a `voices/` folder with
-  `<voice>.bin` files (`af_heart`, `am_michael`, `bf_emma`, `bm_george`, ...).
+- Модель Kokoro в `~/Library/Application Support/local.eng.cards/models/kokoro/`: `model.onnx` и папка `voices/` с
+  файлами `<voice>.bin` (`af_heart`, `am_michael`, `bf_emma`, `bm_george`, ...). Запасной вариант для разработки:
+  `models/kokoro/` в корне репозитория (его нет в git).
 
-The project folder is baked into the build (`CARGO_MANIFEST_DIR`), so the app is meant to be built locally on this machine.
+Приложение сначала ищет модель и `.env` в папке данных, поэтому сборка из git worktree не требует копий этих файлов.
 
 ## Run and build
 
