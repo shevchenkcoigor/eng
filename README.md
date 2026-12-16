@@ -57,7 +57,7 @@ cd app && npm audit --audit-level=high && (cd src-tauri && cargo audit)
 ```
 
 `cd app && npm run fix` applies the automatic fixes (`cargo clippy --fix`, `cargo fmt`). After cloning, enable the
-hooks once: `git config core.hooksPath .githooks` (`pre-commit` checks `cargo fmt`, `pre-push` blocks pushes to `main`).
+hooks once: `git config core.hooksPath .githooks` (`pre-commit` checks `cargo fmt` and runs `gitleaks` on staged changes, `brew install gitleaks`; `pre-push` blocks pushes to `main`).
 
 ## Contributing
 
