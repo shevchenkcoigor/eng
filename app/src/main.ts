@@ -111,7 +111,15 @@ function onTalk(event: TalkEvent): void {
     setTalking(false);
     open.clear();
     $("talk-status").textContent = "Разговор окончен";
-    if (event.error) fail(event.error);
+    if (event.error) {
+      // Intended: the error text stays visible and is not overwritten by the analysis status;
+      // the learner can still press "Разобрать разговор" to read it.
+      fail(event.error);
+      return;
+    }
+    // The backend starts the analysis by itself; show its status without a button press.
+    // Skipped when the learner has left the talk tab, so nothing polls or writes in the background.
+    if (!$("talk").hidden) loadSuggestions().catch(fail);
     return;
   }
   let line = open.get(event.role);
@@ -173,16 +181,28 @@ interface SuggestResult {
 }
 
 const POLL_MS = 2000;
+// 90 x 2 s = 180 s; the backend worst case is 4 x 20 s + 2 + 4 + 8 s = 94 s, so the UI waits longer than it.
 const MAX_POLLS = 90;
 let suggestions: Suggestion[] = [];
 let pollTimer: number | undefined;
 // Bumped by every stop and every new load, so a response from an older request is ignored.
 let pollToken = 0;
+// Start of the current pending view (ms) and the one-second timer that redraws the elapsed time.
+let pendingSince: number | undefined;
+let tickTimer: number | undefined;
 
 function stopPolling(): void {
   pollToken++;
   window.clearTimeout(pollTimer);
   pollTimer = undefined;
+  window.clearInterval(tickTimer);
+  tickTimer = undefined;
+  pendingSince = undefined;
+}
+
+function pendingLabel(): string {
+  const seconds = Math.floor((Date.now() - (pendingSince ?? Date.now())) / 1000);
+  return `Анализ разговора идёт… ${seconds} с`;
 }
 
 function renderSuggestions(result: SuggestResult): void {
@@ -204,7 +224,7 @@ function renderSuggestions(result: SuggestResult): void {
   $("error").textContent = "";
   switch (result.status) {
     case "pending":
-      $("talk-status").textContent = "Анализ разговора идёт…";
+      $("talk-status").textContent = pendingLabel();
       break;
     case "done":
       $("talk-status").textContent = suggestions.length ? "Сними галочки с лишних:" : "Новых карточек не нашлось";
@@ -222,22 +242,30 @@ function renderSuggestions(result: SuggestResult): void {
 }
 
 /** Reads the stored analysis; while it is pending, asks again every POLL_MS, up to MAX_POLLS times. */
-async function loadSuggestions(polls = 0): Promise<void> {
+async function loadSuggestions(polls = 0, since?: number): Promise<void> {
   stopPolling();
   const token = pollToken;
+  pendingSince = since;
   try {
     const result = await invoke<SuggestResult>("suggest");
     if (token !== pollToken) return;
+    if (result.status === "pending") pendingSince ??= Date.now();
     renderSuggestions(result);
     if (result.status !== "pending") return;
+    const started = pendingSince;
+    tickTimer = window.setInterval(() => {
+      if (token !== pollToken) return;
+      $("talk-status").textContent = pendingLabel();
+    }, 1000);
     if (polls >= MAX_POLLS) {
+      stopPolling();
       $("talk-status").textContent = "Анализ идёт слишком долго, попробуй позже";
       $("reanalyse").hidden = false;
       return;
     }
     pollTimer = window.setTimeout(() => {
       if (token !== pollToken) return;
-      void loadSuggestions(polls + 1).catch(fail);
+      void loadSuggestions(polls + 1, started).catch(fail);
     }, POLL_MS);
   } catch (error) {
     if (token !== pollToken) return;
