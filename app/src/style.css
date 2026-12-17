@@ -23,3 +23,13 @@ li span { margin-right: auto; }
 #chat:empty { display: none; }
 #chat .learner { font-weight: 600; }
 #chat .clip { margin-left: 0.5em; padding: 0 0.5em; font-weight: normal; }
+#texts li { cursor: default; }
+#texts .title { margin-right: auto; cursor: pointer; }
+#text-title { width: 100%; box-sizing: border-box; font: inherit; margin-bottom: 8px; }
+#reader-body { white-space: pre-wrap; font-size: 20px; line-height: 1.7; }
+#reader-body .word { cursor: pointer; border-radius: 3px; }
+#reader-body .word:hover { background: rgba(120, 160, 255, 0.3); }
+#card-panel { margin-top: 16px; padding: 12px; border: 1px solid rgba(128, 128, 128, 0.5); border-radius: 8px; }
+#card-word { font-size: 24px; font-weight: 600; margin: 0; }
+#card-sentence { opacity: 0.8; }
+#card-llm { opacity: 0.5; font-style: italic; }

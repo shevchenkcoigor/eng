@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "fix": "cd src-tauri && cargo clippy --fix --all-targets --allow-dirty --allow-staged && cargo fmt",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test": "vitest run"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0"
@@ -15,6 +16,7 @@
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.1",
     "typescript": "^7.0.2",
-    "vite": "^8.4.2"
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
   }
 }

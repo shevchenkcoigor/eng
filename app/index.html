@@ -10,6 +10,7 @@
       <nav>
         <button data-tab="review" class="active">Повторение</button>
         <button data-tab="talk">Разговор</button>
+        <button data-tab="read">Чтение</button>
         <button data-tab="add">Добавить</button>
         <button data-tab="list">Карточки</button>
         <button data-tab="settings">Настройки</button>
@@ -62,6 +63,25 @@
         <textarea id="lines" rows="10"></textarea>
         <button id="save">Добавить</button>
         <p id="saved"></p>
+      </section>
+      <section id="read" hidden>
+        <div id="texts-view">
+          <input id="text-title" placeholder="Название (необязательно)" />
+          <textarea id="text-body" rows="8" placeholder="Вставь английский текст"></textarea>
+          <button id="text-save">Сохранить текст</button>
+          <ul id="texts"></ul>
+        </div>
+        <div id="reader" hidden>
+          <button id="reader-back">← К списку</button>
+          <h3 id="reader-title"></h3>
+          <div id="reader-body"></div>
+          <div id="card-panel" hidden>
+            <p id="card-word"></p>
+            <p id="card-sentence"></p>
+            <p id="card-llm">Здесь появится карточка от ИИ.</p>
+            <button id="card-close">Закрыть</button>
+          </div>
+        </div>
       </section>
       <section id="settings" hidden>
         <p><label>Мой уровень
