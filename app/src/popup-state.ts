@@ -1,6 +1,7 @@
 /** Pure state of the word popup: dedupe of taps, stale replies, save progress. No DOM, no Tauri. */
 
-export type Phase = "closed" | "loading" | "ready" | "error";
+/** `idle`: opened on a word, no card asked for yet. */
+export type Phase = "closed" | "idle" | "loading" | "ready" | "error";
 
 export interface PopupState {
   phase: Phase;
@@ -23,17 +24,18 @@ export function popupKey(word: string, sentence: string): string {
 export const isSaving = (state: PopupState): boolean => state.savingToken === state.token;
 
 /**
- * A tap on a word. `request` is true when the caller must start `explain_word` (with `state.token`);
- * a repeat tap on the same word while loading or ready only keeps the popup, an error allows a retry.
+ * A tap on a word. A tap on another word (or on any word after a close) `reset`s the popup to `idle` with a new
+ * token, which drops the old card and any reply still on its way; a repeat tap on the same word changes nothing.
  */
-export function open(state: PopupState, key: string): { state: PopupState; request: boolean } {
-  if (state.phase !== "closed" && state.phase !== "error" && state.key === key) {
-    return { state, request: false };
-  }
-  return {
-    state: { ...state, phase: "loading", key, token: state.token + 1, saved: false },
-    request: true,
-  };
+export function open(state: PopupState, key: string): { state: PopupState; reset: boolean } {
+  if (state.phase !== "closed" && state.key === key) return { state, reset: false };
+  return { state: { ...state, phase: "idle", key, token: state.token + 1, saved: false }, reset: true };
+}
+
+/** The "create card" button: `start` is true when the caller must call `explain_word` (with `state.token`). */
+export function request(state: PopupState): { state: PopupState; start: boolean } {
+  if (state.phase !== "idle" && state.phase !== "error") return { state, start: false };
+  return { state: { ...state, phase: "loading", token: state.token + 1 }, start: true };
 }
 
 export function close(state: PopupState): PopupState {

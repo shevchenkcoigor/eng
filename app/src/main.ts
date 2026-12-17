@@ -1,7 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import "./style.css";
 import { placePopup, wordsInRange } from "./popup";
-import { beginSave, CLOSED, close, endSave, isSaving, open as openPopup, type PopupState, popupKey, settle } from "./popup-state";
+import { beginSave, CLOSED, close, endSave, isSaving, open as openPopup, request, type PopupState, popupKey, settle } from "./popup-state";
 import { sentenceAround, WORD } from "./sentence";
 
 interface Item { id: string; front: string; back: string; context: string }
@@ -416,6 +416,8 @@ const popup = $("card-popup");
 let popupAnchor: (() => DOMRect) | null = null;
 let popupCard: WordCard | null = null;
 let popupSaved = "";
+let popupWord = "";
+let popupSentence = "";
 let popupLogic: PopupState = CLOSED;
 
 /** Puts the popup next to its anchor, inside the window; flips above the word near the bottom edge. */
@@ -437,6 +439,9 @@ function setPopupError(text: string): void {
 
 function renderCard(): void {
   $("popup-status").textContent = popupLogic.phase === "loading" ? "Загружаю карточку…" : popupLogic.saved ? popupSaved : "";
+  const create = $<HTMLButtonElement>("popup-create");
+  create.hidden = popupLogic.phase !== "idle" && popupLogic.phase !== "error";
+  create.textContent = popupLogic.phase === "error" ? "Повторить" : "Создать карточку";
   $("popup-card").hidden = popupCard === null;
   if (popupCard) {
     $("popup-front").textContent = popupCard.front;
@@ -473,17 +478,19 @@ function highlight(start: number, end: number): void {
   for (const el of highlighted) el.classList.add("active");
 }
 
-/** Opens the popup for a tapped word or a selected phrase and asks the backend for its card. */
+/** Opens the popup for a tapped word or a selected phrase and shows it; the card is made only on the button. */
 function openCard(word: string, sentence: string, anchor: () => DOMRect, start: number, end: number): void {
   highlight(start, end);
   popupAnchor = anchor;
   const opened = openPopup(popupLogic, popupKey(word, sentence));
   popupLogic = opened.state;
-  if (!opened.request) {
+  if (!opened.reset) {
     placeCard();
     return;
   }
   popupCard = null;
+  popupWord = word;
+  popupSentence = sentence;
   $("popup-error").textContent = "";
   $("popup-word").textContent = word;
   $("popup-sentence").textContent = sentence;
@@ -491,7 +498,16 @@ function openCard(word: string, sentence: string, anchor: () => DOMRect, start: 
   $("popup-say-sentence").hidden = !speakable(sentence);
   popup.hidden = false;
   renderCard();
-  void loadCard(word, sentence, popupLogic.token);
+}
+
+/** The "create card" button: asks the backend for the card of the word in the popup. */
+function createCard(): void {
+  const requested = request(popupLogic);
+  if (!requested.start) return;
+  popupLogic = requested.state;
+  $("popup-error").textContent = "";
+  renderCard();
+  void loadCard(popupWord, popupSentence, popupLogic.token);
 }
 
 function closeCard(): void {
@@ -529,6 +545,7 @@ function sayInPopup(phrase: string): void {
 }
 $("popup-say-word").onclick = () => sayInPopup($("popup-word").textContent ?? "");
 $("popup-say-sentence").onclick = () => sayInPopup($("popup-sentence").textContent ?? "");
+$("popup-create").onclick = createCard;
 $("popup-save").onclick = () => void saveCard();
 $("popup-close").onclick = closeCard;
 // Capture phase: a click outside closes the popup first, then the reader may reopen it for the tapped word.
