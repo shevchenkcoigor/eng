@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { placePopup } from "./popup";
+import { placePopup, wordsInRange } from "./popup";
 
 const viewport = { width: 600, height: 800 };
 const size = { width: 300, height: 200 };
@@ -32,5 +32,25 @@ describe("placePopup", () => {
 
   it("pins a popup bigger than the window to the margin", () => {
     expect(placePopup(box(100, 100), { width: 900, height: 900 }, viewport)).toMatchObject({ left: 8, top: 8 });
+  });
+});
+
+describe("wordsInRange", () => {
+  const words = [{ start: 0, end: 3 }, { start: 4, end: 7 }, { start: 8, end: 12 }];
+
+  it("returns the tapped word", () => {
+    expect(wordsInRange(words, 4, 7)).toEqual([1]);
+  });
+
+  it("returns every word of a phrase", () => {
+    expect(wordsInRange(words, 2, 9)).toEqual([0, 1, 2]);
+  });
+
+  it("leaves out a word that only touches the range", () => {
+    expect(wordsInRange(words, 3, 8)).toEqual([1]);
+  });
+
+  it("returns nothing outside the words", () => {
+    expect(wordsInRange(words, 20, 30)).toEqual([]);
   });
 });

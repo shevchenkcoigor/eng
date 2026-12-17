@@ -30,3 +30,15 @@ export function placePopup(anchor: Box, size: Size, viewport: Size, gap = 8, mar
     placement: below ? "below" : "above",
   };
 }
+
+/** Offsets of a word in the reader text: [start, end). */
+export interface Span { start: number; end: number }
+
+/** Indices of the words that overlap the range [start, end); a word that only touches it is left out. */
+export function wordsInRange(words: readonly Span[], start: number, end: number): number[] {
+  const hit: number[] = [];
+  words.forEach((word, i) => {
+    if (word.end > start && word.start < end) hit.push(i);
+  });
+  return hit;
+}

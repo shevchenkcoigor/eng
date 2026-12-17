@@ -1,6 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import "./style.css";
-import { placePopup } from "./popup";
+import { placePopup, wordsInRange } from "./popup";
 import { beginSave, CLOSED, close, endSave, isSaving, open as openPopup, type PopupState, popupKey, settle } from "./popup-state";
 import { sentenceAround, WORD } from "./sentence";
 
@@ -464,8 +464,18 @@ async function loadCard(word: string, sentence: string, token: number): Promise<
   renderCard();
 }
 
+let highlighted: HTMLElement[] = [];
+
+/** Marks exactly the words of [start, end) as the active ones, so the popup's word stays visible. */
+function highlight(start: number, end: number): void {
+  for (const el of highlighted) el.classList.remove("active");
+  highlighted = wordsInRange(readerWords, start, end).map((i) => readerWords[i].el);
+  for (const el of highlighted) el.classList.add("active");
+}
+
 /** Opens the popup for a tapped word or a selected phrase and asks the backend for its card. */
-function openCard(word: string, sentence: string, anchor: () => DOMRect): void {
+function openCard(word: string, sentence: string, anchor: () => DOMRect, start: number, end: number): void {
+  highlight(start, end);
   popupAnchor = anchor;
   const opened = openPopup(popupLogic, popupKey(word, sentence));
   popupLogic = opened.state;
@@ -485,6 +495,7 @@ function openCard(word: string, sentence: string, anchor: () => DOMRect): void {
 }
 
 function closeCard(): void {
+  highlight(0, 0);
   popupLogic = close(popupLogic);
   popupAnchor = null;
   popup.hidden = true;
@@ -613,14 +624,14 @@ $("reader-body").onclick = (event) => {
       const start = hit[0].start;
       const end = hit[hit.length - 1].end;
       const anchor = range.cloneRange();
-      openCard(readerText.slice(start, end).replace(/\s+/g, " "), sentenceAround(readerText, start, end), () => anchor.getBoundingClientRect());
+      openCard(readerText.slice(start, end).replace(/\s+/g, " "), sentenceAround(readerText, start, end), () => anchor.getBoundingClientRect(), start, end);
       return;
     }
   }
   const target = event.target;
   if (target instanceof HTMLElement && target.classList.contains("word")) {
     const start = Number(target.dataset.start);
-    openCard(target.textContent ?? "", sentenceAround(readerText, start, Number(target.dataset.end)), () => target.getBoundingClientRect());
+    openCard(target.textContent ?? "", sentenceAround(readerText, start, Number(target.dataset.end)), () => target.getBoundingClientRect(), start, Number(target.dataset.end));
   } else {
     closeCard();
   }
