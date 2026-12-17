@@ -1,5 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import "./style.css";
+import { placePopup, wordsInRange } from "./popup";
+import { beginSave, CLOSED, close, endSave, isSaving, open as openPopup, request, requestTranslation, settleTranslation, type PopupState, popupKey, settle } from "./popup-state";
 import { sentenceAround, WORD } from "./sentence";
 
 interface Item { id: string; front: string; back: string; context: string }
@@ -18,7 +20,7 @@ const speakable = (text: string) => text !== "" && !/[а-яё]/i.test(text);
 
 const fail = (error: unknown) => { $("error").textContent = String(error); };
 
-async function say(phrase: string): Promise<void> {
+async function say(phrase: string, onError: (error: unknown) => void = fail): Promise<void> {
   try {
     const wav = await invoke<ArrayBuffer>("speak", { phrase, voice: voice.value, speed: Number(speed.value) });
     audio?.pause();
@@ -28,7 +30,7 @@ async function say(phrase: string): Promise<void> {
     await audio.play();
     $("error").textContent = "";
   } catch (error) {
-    fail(error);
+    onError(error);
   }
 }
 
@@ -407,19 +409,198 @@ for (const tab of document.querySelectorAll<HTMLButtonElement>("nav button")) {
 interface TextSummary { id: number; title: string; createdAt: number }
 interface TextFull { id: number; title: string; body: string }
 
-/**
- * Hook for the LLM card (issue #12): called with the tapped word or selected phrase
- * and the whole sentence around it. For now it only shows both.
- */
-function openCard(word: string, sentence: string): void {
-  $("card-word").textContent = word;
-  $("card-sentence").textContent = sentence;
-  $("card-panel").hidden = false;
+interface WordCard { front: string; back: string; context: string }
+interface Translation { word: string; sentence: string }
+interface Imported { added: number; updated: number }
+
+const popup = $("card-popup");
+let popupAnchor: (() => DOMRect) | null = null;
+let popupCard: WordCard | null = null;
+let popupSaved = "";
+let popupWord = "";
+let popupSentence = "";
+let popupLogic: PopupState = CLOSED;
+
+/** Puts the popup next to its anchor, inside the window; flips above the word near the bottom edge. */
+function placeCard(): void {
+  if (popup.hidden || !popupAnchor) return;
+  const pos = placePopup(
+    popupAnchor(),
+    { width: popup.offsetWidth, height: popup.offsetHeight },
+    { width: window.innerWidth, height: window.innerHeight },
+  );
+  popup.style.left = `${pos.left}px`;
+  popup.style.top = `${pos.top}px`;
+}
+
+function setPopupError(text: string): void {
+  $("popup-error").textContent = text;
+  placeCard();
+}
+
+/** Changes the text of a button but keeps its "$" marker. */
+function setLabel(button: HTMLElement, text: string): void {
+  const label = button.querySelector(".label");
+  if (label) label.textContent = text;
+  button.setAttribute("aria-label", `${text}. Платный запрос к Gemini`);
+}
+
+function renderCard(): void {
+  $("popup-status").textContent = [
+    popupLogic.translation === "loading" ? "Перевожу…" : "",
+    popupLogic.phase === "loading" ? "Загружаю карточку…" : "",
+    popupLogic.saved ? popupSaved : "",
+  ].filter(Boolean).join(" · ");
+  const translate = $<HTMLButtonElement>("popup-translate");
+  translate.hidden = popupLogic.translation !== "idle" && popupLogic.translation !== "error";
+  setLabel(translate, popupLogic.translation === "error" ? "Повторить перевод" : "Перевести");
+  const create = $<HTMLButtonElement>("popup-create");
+  create.hidden = popupLogic.phase !== "idle" && popupLogic.phase !== "error";
+  setLabel(create, popupLogic.phase === "error" ? "Повторить создание" : "Создать карточку");
+  $("popup-card").hidden = popupCard === null;
+  if (popupCard) {
+    $("popup-front").textContent = popupCard.front;
+    $("popup-back").textContent = popupCard.back;
+  }
+  const save = $<HTMLButtonElement>("popup-save");
+  save.disabled = isSaving(popupLogic) || popupLogic.saved;
+  save.textContent = popupLogic.saved ? "Сохранено" : "Сохранить";
+  placeCard();
+}
+
+async function loadCard(word: string, sentence: string, token: number): Promise<void> {
+  let card: WordCard | null = null;
+  let failure = "";
+  try {
+    card = await invoke<WordCard>("explain_word", { word, sentence, level: level.value });
+  } catch (error) {
+    failure = String(error);
+  }
+  const settled = settle(popupLogic, token, card !== null);
+  if (!settled.applied) return;
+  popupLogic = settled.state;
+  popupCard = card;
+  $("popup-card-error").textContent = failure;
+  renderCard();
+}
+
+let highlighted: HTMLElement[] = [];
+
+/** Marks exactly the words of [start, end) as the active ones, so the popup's word stays visible. */
+function highlight(start: number, end: number): void {
+  for (const el of highlighted) el.classList.remove("active");
+  highlighted = wordsInRange(readerWords, start, end).map((i) => readerWords[i].el);
+  for (const el of highlighted) el.classList.add("active");
+}
+
+/** Opens the popup for a tapped word or a selected phrase and shows it; the card is made only on the button. */
+function openCard(word: string, sentence: string, anchor: () => DOMRect, start: number, end: number): void {
+  highlight(start, end);
+  popupAnchor = anchor;
+  const opened = openPopup(popupLogic, popupKey(word, sentence));
+  popupLogic = opened.state;
+  if (!opened.reset) {
+    placeCard();
+    return;
+  }
+  popupCard = null;
+  popupWord = word;
+  popupSentence = sentence;
+  for (const id of ["popup-error", "popup-card-error", "popup-translate-error"]) $(id).textContent = "";
+  $("popup-word").textContent = word;
+  $("popup-word-ru").textContent = "";
+  $("popup-sentence-ru").textContent = "";
+  $("popup-sentence").textContent = sentence;
+  $("popup-say-word").hidden = !speakable(word);
+  $("popup-say-sentence").hidden = !speakable(sentence);
+  popup.hidden = false;
+  renderCard();
+}
+
+/** The "translate" button: asks the backend for the Russian translation of the word and the sentence. */
+async function translateText(): Promise<void> {
+  const requested = requestTranslation(popupLogic);
+  if (!requested.start) return;
+  popupLogic = requested.state;
+  const epoch = popupLogic.epoch;
+  $("popup-translate-error").textContent = "";
+  renderCard();
+  let result: Translation | null = null;
+  let failure = "";
+  try {
+    result = await invoke<Translation>("translate", { word: popupWord, sentence: popupSentence });
+  } catch (error) {
+    failure = String(error);
+  }
+  const settled = settleTranslation(popupLogic, epoch, result !== null);
+  if (!settled.applied) return;
+  popupLogic = settled.state;
+  $("popup-word-ru").textContent = result?.word ?? "";
+  $("popup-sentence-ru").textContent = result?.sentence ?? "";
+  $("popup-translate-error").textContent = failure;
+  renderCard();
+}
+
+/** The "create card" button: asks the backend for the card of the word in the popup. */
+function createCard(): void {
+  const requested = request(popupLogic);
+  if (!requested.start) return;
+  popupLogic = requested.state;
+  $("popup-card-error").textContent = "";
+  renderCard();
+  void loadCard(popupWord, popupSentence, popupLogic.token);
 }
 
 function closeCard(): void {
-  $("card-panel").hidden = true;
+  highlight(0, 0);
+  popupLogic = close(popupLogic);
+  popupAnchor = null;
+  popup.hidden = true;
 }
+
+async function saveCard(): Promise<void> {
+  const card = popupCard;
+  const begun = beginSave(popupLogic);
+  if (!card || !begun.start) return;
+  popupLogic = begun.state;
+  const token = popupLogic.token;
+  renderCard();
+  let failure = "";
+  let result: Imported | null = null;
+  try {
+    result = await invoke<Imported>("save_word_card", { card });
+  } catch (error) {
+    failure = String(error);
+  }
+  const ended = endSave(popupLogic, token, result !== null);
+  if (!ended.applied) return;
+  popupLogic = ended.state;
+  popupSaved = result && result.added > 0 ? "Карточка добавлена" : "Карточка обновлена";
+  $("popup-card-error").textContent = failure;
+  renderCard();
+}
+
+function sayInPopup(phrase: string): void {
+  $("popup-error").textContent = "";
+  void say(phrase, (error) => setPopupError(String(error)));
+}
+$("popup-say-word").onclick = () => sayInPopup($("popup-word").textContent ?? "");
+$("popup-say-sentence").onclick = () => sayInPopup($("popup-sentence").textContent ?? "");
+$("popup-create").onclick = createCard;
+$("popup-translate").onclick = () => void translateText();
+$("popup-save").onclick = () => void saveCard();
+$("popup-close").onclick = closeCard;
+// Capture phase: a click outside closes the popup first, then the reader may reopen it for the tapped word.
+document.addEventListener("click", (event) => {
+  // Clicks in the reader are decided by its own handler, so a repeat tap on the same word keeps the popup.
+  const target = event.target;
+  if (!popup.hidden && target instanceof Node && !popup.contains(target) && !$("reader-body").contains(target)) closeCard();
+}, true);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !popup.hidden) closeCard();
+});
+window.addEventListener("resize", placeCard);
+window.addEventListener("scroll", placeCard, true);
 
 let confirmTimer: number | undefined;
 
@@ -501,19 +682,21 @@ $("reader-body").onclick = (event) => {
     if (hit.length > 0) {
       const start = hit[0].start;
       const end = hit[hit.length - 1].end;
-      openCard(readerText.slice(start, end).replace(/\s+/g, " "), sentenceAround(readerText, start, end));
+      const anchor = range.cloneRange();
+      openCard(readerText.slice(start, end).replace(/\s+/g, " "), sentenceAround(readerText, start, end), () => anchor.getBoundingClientRect(), start, end);
       return;
     }
   }
   const target = event.target;
   if (target instanceof HTMLElement && target.classList.contains("word")) {
     const start = Number(target.dataset.start);
-    openCard(target.textContent ?? "", sentenceAround(readerText, start, Number(target.dataset.end)));
+    openCard(target.textContent ?? "", sentenceAround(readerText, start, Number(target.dataset.end)), () => target.getBoundingClientRect(), start, Number(target.dataset.end));
+  } else {
+    closeCard();
   }
 };
 
 $("reader-back").onclick = () => void showTexts().catch(fail);
-$("card-close").onclick = closeCard;
 
 $("text-save").onclick = async () => {
   const title = $<HTMLInputElement>("text-title");

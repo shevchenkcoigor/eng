@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 
 use analysis::SuggestionsState;
 use db::{Db, Imported, Item, Queue, TextFull, TextSummary};
-use gemini::{Profile, WordCard};
+use gemini::{Profile, Translation, WordCard};
 use talk::TalkEvent;
 use tts::Tts;
 
@@ -146,6 +146,20 @@ async fn explain_word(
         .map_err(message)
 }
 
+/// A Russian translation of a word in its sentence and of the whole sentence.
+/// Only a translation: no card, nothing saved. Makes a network call.
+#[tauri::command]
+async fn translate(
+    app: State<'_, App>,
+    word: String,
+    sentence: String,
+) -> Result<Translation, String> {
+    let key = gemini::api_key(&app.dirs).map_err(message)?;
+    gemini::translate(&key, &word, &sentence)
+        .await
+        .map_err(message)
+}
+
 /// Saves a card from `explain_word` like an import line; an existing front is updated.
 #[tauri::command]
 fn save_word_card(app: State<'_, App>, card: WordCard) -> Result<Imported, String> {
@@ -226,6 +240,7 @@ fn main() {
             suggest,
             reanalyse,
             explain_word,
+            translate,
             save_word_card,
             start_talk,
             stop_talk,
