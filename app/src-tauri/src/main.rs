@@ -5,6 +5,8 @@ mod assets;
 mod audio;
 mod db;
 mod gemini;
+mod log;
+mod mistakes;
 mod recording;
 mod talk;
 mod tts;
@@ -241,6 +243,7 @@ fn main() {
             let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
             let data = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data)?;
+            log::init(&data);
             let mut db = match Db::open(&data.join("cards.db")) {
                 Ok(db) => db,
                 Err(e) => startup_failed(&e),

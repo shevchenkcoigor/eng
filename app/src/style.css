@@ -44,3 +44,4 @@ li span { margin-right: auto; }
 #popup-back { margin: 4px 0 8px; }
 .popup-error { color: #d33; margin: 4px 0 0; }
 .paid { color: #c80; font-weight: 700; }
+.seen { opacity: 0.6; }

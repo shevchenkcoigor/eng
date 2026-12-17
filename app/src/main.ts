@@ -253,7 +253,7 @@ async function toggleTalk(interview: boolean): Promise<void> {
 $("talk-toggle").onclick = () => { $("talk-toggle").blur(); void toggleTalk(false); };
 $("interview").onclick = () => { $("interview").blur(); void toggleTalk(true); };
 
-interface Suggestion { front: string; back: string; context: string }
+interface Suggestion { front: string; back: string; context: string; seen_in_talks: number }
 interface SuggestResult {
   status: "none" | "pending" | "done" | "failed";
   cards: Suggestion[];
@@ -296,6 +296,12 @@ function renderSuggestions(result: SuggestResult): void {
     const info = document.createElement("span");
     info.textContent = `${s.back} — ${s.front} (${s.context})`;
     label.append(check, " ", info);
+    if (s.seen_in_talks >= 2) {
+      const why = document.createElement("small");
+      why.className = "seen";
+      why.textContent = `в ${s.seen_in_talks} разговорах`;
+      label.append(" ", why);
+    }
     row.append(label);
     return row;
   }));

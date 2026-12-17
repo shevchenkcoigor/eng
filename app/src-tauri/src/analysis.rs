@@ -11,7 +11,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager};
 
 use crate::db::{AnalysisStatus, Db};
-use crate::gemini::{self, Suggestion};
+use crate::gemini::{self, Suggested, Suggestion};
 use crate::{App, lock};
 
 /// A talk with fewer learner lines has too little to learn from and costs a model call for nothing.
@@ -106,7 +106,7 @@ pub fn prepare(db: &Mutex<Db>, running: &Running, session: i64) -> Result<Prepar
 pub async fn complete<M, F>(db: &Mutex<Db>, job: Job, model: M) -> Result<()>
 where
     M: FnOnce(String, Vec<String>) -> F,
-    F: Future<Output = Result<Vec<Suggestion>>>,
+    F: Future<Output = Result<Suggested>>,
 {
     let Job {
         session,
@@ -118,28 +118,62 @@ where
         .catch_unwind()
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the analysis stopped unexpectedly")));
-    let db = lock(db);
-    match outcome {
-        Ok(cards) => db.save_analysis(
-            session,
-            AnalysisStatus::Done,
-            &serde_json::to_string(&cards)?,
-            None,
-        ),
-        Err(e) => db.save_analysis(
-            session,
-            AnalysisStatus::Failed,
-            "[]",
-            Some(&format!("{e:#}")),
-        ),
+    // Log lines are collected and written after the database lock is released.
+    let mut lines = Vec::new();
+    let stored = {
+        let db = lock(db);
+        match outcome {
+            Ok(found) => {
+                lines.push(format!(
+                    "session={session} analysis: cards={} singles={}",
+                    found.cards.len(),
+                    found.singles.len()
+                ));
+                lines.extend(
+                    found
+                        .trace
+                        .iter()
+                        .map(|line| format!("session={session} {line}")),
+                );
+                match db.finish_analysis(session, &found) {
+                    Ok(more) => {
+                        lines.extend(more);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        lines.push(format!(
+                            "session={session} analysis not stored: {}",
+                            crate::log::flat(&format!("{e:#}"))
+                        ));
+                        Err(e)
+                    }
+                }
+            }
+            Err(e) => {
+                lines.push(format!(
+                    "session={session} analysis failed: {}",
+                    crate::log::flat(&format!("{e:#}"))
+                ));
+                db.save_analysis(
+                    session,
+                    AnalysisStatus::Failed,
+                    "[]",
+                    Some(&format!("{e:#}")),
+                )
+            }
+        }
+    };
+    for line in &lines {
+        crate::log::line(line);
     }
+    stored
 }
 
 /// Runs the jobs one after another, so a restart does not fire many paid requests at once.
 pub async fn complete_all<M, F>(db: &Mutex<Db>, jobs: Vec<Job>, mut model: M)
 where
     M: FnMut(String, Vec<String>) -> F,
-    F: Future<Output = Result<Vec<Suggestion>>>,
+    F: Future<Output = Result<Suggested>>,
 {
     for job in jobs {
         let session = job.session;
@@ -198,7 +232,7 @@ async fn ask_gemini(
     dirs: Vec<std::path::PathBuf>,
     transcript: String,
     known: Vec<String>,
-) -> Result<Vec<Suggestion>> {
+) -> Result<Suggested> {
     let key = gemini::api_key(&dirs)?;
     let known: Vec<&str> = known.iter().map(String::as_str).collect();
     gemini::suggest(&key, &transcript, &known).await
@@ -283,7 +317,7 @@ mod tests {
         running: &Running,
         session: i64,
         calls: &AtomicUsize,
-        reply: Result<Vec<Suggestion>, &str>,
+        reply: Result<Suggested, &str>,
     ) -> bool {
         let Prepared::Job(job) = prepare(db, running, session).unwrap() else {
             return false;
@@ -306,7 +340,7 @@ mod tests {
         let run = running();
         talk(&db, 1, MIN_LEARNER_LINES - 1);
         let calls = AtomicUsize::new(0);
-        assert!(!analyse(&db, &run, 1, &calls, Ok(vec![card("x")])).await);
+        assert!(!analyse(&db, &run, 1, &calls, Ok(vec![card("x")].into())).await);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(read(&db).unwrap().status, AnalysisStatus::None);
         assert!(lock(&run).is_empty());
@@ -324,7 +358,7 @@ mod tests {
         assert_eq!(state.error.as_deref(), Some("network down"));
         assert!(state.cards.is_empty());
 
-        analyse(&db, &run, 1, &calls, Ok(vec![card("run out of")])).await;
+        analyse(&db, &run, 1, &calls, Ok(vec![card("run out of")].into())).await;
         let state = read(&db).unwrap();
         assert_eq!(state.status, AnalysisStatus::Done);
         assert_eq!(state.error, None);
@@ -338,7 +372,7 @@ mod tests {
         talk(&db, 1, MIN_LEARNER_LINES);
         let calls = AtomicUsize::new(0);
         let cards = vec![card("Run Out Of"), card("fed up")];
-        analyse(&db, &running(), 1, &calls, Ok(cards)).await;
+        analyse(&db, &running(), 1, &calls, Ok(cards.into())).await;
         assert_eq!(fronts(&read(&db).unwrap()), ["Run Out Of", "fed up"]);
         lock(&db).import("  run out of ;кончаться;").unwrap();
         assert_eq!(fronts(&read(&db).unwrap()), ["fed up"]);
@@ -349,11 +383,36 @@ mod tests {
         let (_file, db) = open();
         talk(&db, 1, MIN_LEARNER_LINES);
         let calls = AtomicUsize::new(0);
-        analyse(&db, &running(), 1, &calls, Ok(vec![card("a"), card("b")])).await;
+        analyse(
+            &db,
+            &running(),
+            1,
+            &calls,
+            Ok(vec![card("a"), card("b")].into()),
+        )
+        .await;
         let first = fronts(&read(&db).unwrap()).join(",");
         let second = fronts(&read(&db).unwrap()).join(",");
         assert_eq!((first.as_str(), second.as_str()), ("a,b", "a,b"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn single_mistake_in_two_talks_is_suggested_after_the_second() {
+        let (_file, db) = open();
+        let run = running();
+        talk(&db, 1, MIN_LEARNER_LINES);
+        talk(&db, 2, MIN_LEARNER_LINES);
+        let calls = AtomicUsize::new(0);
+        let slip = || Suggested {
+            cards: Vec::new(),
+            singles: vec![card("я согласен")],
+            trace: Vec::new(),
+        };
+        analyse(&db, &run, 1, &calls, Ok(slip())).await;
+        assert!(fronts(&read(&db).unwrap()).is_empty());
+        analyse(&db, &run, 2, &calls, Ok(slip())).await;
+        assert_eq!(fronts(&read(&db).unwrap()), ["я согласен"]);
     }
 
     #[tokio::test]
@@ -366,7 +425,7 @@ mod tests {
         };
         assert!(matches!(prepare(&db, &run, 1).unwrap(), Prepared::Busy));
         assert_eq!(read(&db).unwrap().status, AnalysisStatus::Pending);
-        complete(&db, job, |_, _| async { Ok(vec![card("a")]) })
+        complete(&db, job, |_, _| async { Ok(vec![card("a")].into()) })
             .await
             .unwrap();
         // Finished: the session may be analysed again.
@@ -384,7 +443,7 @@ mod tests {
         complete(&db, job, |_, _| async {
             panic!("model blew up");
             #[expect(unreachable_code)]
-            Ok(Vec::new())
+            Ok(Suggested::default())
         })
         .await
         .unwrap();
@@ -420,7 +479,7 @@ mod tests {
             peak.fetch_max(now, Ordering::SeqCst);
             tokio::task::yield_now().await;
             active.fetch_sub(1, Ordering::SeqCst);
-            Ok(vec![card("a")])
+            Ok(vec![card("a")].into())
         };
         complete_all(&db, jobs, model).await;
         assert_eq!(peak.load(Ordering::SeqCst), 1);
@@ -434,7 +493,7 @@ mod tests {
         let (_file, db) = open();
         talk(&db, 1, MIN_LEARNER_LINES);
         let calls = AtomicUsize::new(0);
-        analyse(&db, &running(), 1, &calls, Ok(vec![card("old")])).await;
+        analyse(&db, &running(), 1, &calls, Ok(vec![card("old")].into())).await;
         talk(&db, 2, 1);
         let state = read(&db).unwrap();
         assert_eq!(
