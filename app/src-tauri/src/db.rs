@@ -103,6 +103,27 @@ pub struct Analysis {
 
 pub struct Db(Connection);
 
+/// Why `Db::open` refused a database, for callers that must tell the cases apart.
+/// Other failures stay plain `anyhow` errors.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OpenError {
+    /// The file was written by a newer app than this one.
+    NewerSchema { found: usize, supported: usize },
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NewerSchema { found, supported } => write!(
+                f,
+                "database schema version {found} is newer than this app supports ({supported})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let mut conn =
@@ -682,11 +703,13 @@ fn verify(conn: &Connection, before: &Snapshot) -> Result<()> {
 fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let applied = usize::try_from(schema_version(&tx)?)?;
-    anyhow::ensure!(
-        applied <= steps.len(),
-        "database schema version {applied} is newer than this app supports ({})",
-        steps.len()
-    );
+    if applied > steps.len() {
+        return Err(OpenError::NewerSchema {
+            found: applied,
+            supported: steps.len(),
+        }
+        .into());
+    }
     if applied == steps.len() {
         return Ok(());
     }
@@ -950,7 +973,18 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        assert!(Db::open(&file.0).is_err());
+        let before = std::fs::read(&file.0).unwrap();
+        let err = Db::open(&file.0)
+            .err()
+            .expect("a newer database is refused");
+        assert_eq!(
+            err.downcast_ref::<OpenError>(),
+            Some(&OpenError::NewerSchema {
+                found: MIGRATIONS.len() + 1,
+                supported: MIGRATIONS.len(),
+            })
+        );
+        assert_eq!(std::fs::read(&file.0).unwrap(), before);
     }
 
     #[test]
