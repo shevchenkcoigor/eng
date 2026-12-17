@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use rs_fsrs::{Card, FSRS, Rating, State};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 
 /// Cards still in (re)learning are shown this early when nothing else is due, as Anki does.
@@ -19,6 +19,27 @@ pub struct Item {
     back: String,
     context: String,
 }
+
+/// A saved reading text without its body, for the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextSummary {
+    pub id: i64,
+    pub title: String,
+    /// Milliseconds since the Unix epoch.
+    pub created_at: i64,
+}
+
+/// A saved reading text with its body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TextFull {
+    pub id: i64,
+    pub title: String,
+    pub body: String,
+}
+
+/// Length of a title derived from the body, in characters.
+const DERIVED_TITLE_CHARS: usize = 40;
 
 #[derive(Debug, Serialize)]
 pub struct Queue {
@@ -142,6 +163,82 @@ impl Db {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Saves a pasted reading text and returns its summary.
+    ///
+    /// An empty title is derived from the first characters of the body.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the body is empty after trimming, or on a database error.
+    pub fn add_text(&self, title: &str, body: &str) -> Result<TextSummary> {
+        let body = body.trim();
+        anyhow::ensure!(!body.is_empty(), "the text is empty");
+        let title = match title.trim() {
+            "" => body
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(DERIVED_TITLE_CHARS)
+                .collect(),
+            given => given.to_owned(),
+        };
+        let created_at = Utc::now().timestamp_millis();
+        self.0.execute(
+            "INSERT INTO texts (title, body, source, created_at) VALUES (?1, ?2, 'reading', ?3)",
+            params![title, body, created_at],
+        )?;
+        Ok(TextSummary {
+            id: self.0.last_insert_rowid(),
+            title,
+            created_at,
+        })
+    }
+
+    /// Saved texts, newest first.
+    pub fn texts(&self) -> Result<Vec<TextSummary>> {
+        let mut stmt = self.0.prepare(
+            "SELECT id, title, created_at FROM texts WHERE source = 'reading'
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(TextSummary {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One saved text.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no text with this id.
+    pub fn text(&self, id: i64) -> Result<TextFull> {
+        self.0
+            .query_row(
+                "SELECT id, title, body FROM texts WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(TextFull {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        body: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?
+            .with_context(|| format!("no text with id {id}"))
+    }
+
+    /// Deletes a saved text; an unknown id is not an error.
+    pub fn delete_text(&self, id: i64) -> Result<()> {
+        self.0.execute("DELETE FROM texts WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     /// Stores one line and returns its id.
@@ -673,6 +770,70 @@ mod tests {
             .unwrap();
         db.0.execute("INSERT INTO texts (body, created_at) VALUES ('t', 1)", [])
             .unwrap();
+    }
+
+    #[test]
+    fn texts_are_listed_newest_first() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        let a = db.add_text("First", "one").unwrap();
+        let b = db.add_text("Second", "two").unwrap();
+        let ids: Vec<i64> = db.texts().unwrap().iter().map(|t| t.id).collect();
+        assert_eq!(ids, [b.id, a.id]);
+        assert_eq!(a.title, "First");
+        let full = db.text(b.id).unwrap();
+        assert_eq!((full.title.as_str(), full.body.as_str()), ("Second", "two"));
+    }
+
+    #[test]
+    fn texts_of_other_sources_are_not_listed() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        db.0.execute(
+            "INSERT INTO texts (title, body, source, created_at) VALUES ('x', 'y', 'chat', 1)",
+            [],
+        )
+        .unwrap();
+        let own = db.add_text("T", "body").unwrap();
+        let ids: Vec<i64> = db.texts().unwrap().iter().map(|t| t.id).collect();
+        assert_eq!(ids, [own.id]);
+    }
+
+    #[test]
+    fn empty_text_body_is_rejected() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        assert!(db.add_text("Title", " \n\t ").is_err());
+        assert!(db.texts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn empty_title_is_derived_from_the_body() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        let long = "word ".repeat(30);
+        let t = db.add_text("  ", &format!("\n{long}")).unwrap();
+        assert_eq!(t.title.chars().count(), DERIVED_TITLE_CHARS);
+        assert!(t.title.starts_with("word word"));
+        assert_eq!(db.text(t.id).unwrap().body, long.trim());
+        assert_eq!(db.add_text("", "Short text").unwrap().title, "Short text");
+    }
+
+    #[test]
+    fn deleting_a_text_removes_it() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        let t = db.add_text("T", "body").unwrap();
+        db.delete_text(t.id).unwrap();
+        assert!(db.texts().unwrap().is_empty());
+        assert!(db.text(t.id).is_err());
+    }
+
+    #[test]
+    fn missing_text_is_an_error() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        assert!(db.text(42).is_err());
     }
 
     #[test]

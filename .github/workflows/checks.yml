@@ -38,6 +38,7 @@ jobs:
           cache: npm
           cache-dependency-path: app/package-lock.json
       - run: npm ci
+      - run: npm test # vitest run
       - run: npm run build # tsc --noEmit && vite build
 
   # The app is macOS only (microphone entitlement, local speech model), so Rust is checked and built on macOS.

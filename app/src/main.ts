@@ -1,5 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import "./style.css";
+import { sentenceAround, WORD } from "./sentence";
 
 interface Item { id: string; front: string; back: string; context: string }
 interface Queue { card: Item | null; intervals: string[]; due: number; total: number }
@@ -398,9 +399,135 @@ for (const tab of document.querySelectorAll<HTMLButtonElement>("nav button")) {
     document.querySelectorAll<HTMLElement>("main section").forEach((s) => { s.hidden = s.id !== tab.dataset.tab; });
     if (tab.dataset.tab !== "talk") clearClips();
     if (tab.dataset.tab === "review") next().catch(fail);
+    if (tab.dataset.tab === "read") showTexts().catch(fail);
     if (tab.dataset.tab === "list") list().catch(fail);
   };
 }
+
+interface TextSummary { id: number; title: string; createdAt: number }
+interface TextFull { id: number; title: string; body: string }
+
+/**
+ * Hook for the LLM card (issue #12): called with the tapped word or selected phrase
+ * and the whole sentence around it. For now it only shows both.
+ */
+function openCard(word: string, sentence: string): void {
+  $("card-word").textContent = word;
+  $("card-sentence").textContent = sentence;
+  $("card-panel").hidden = false;
+}
+
+function closeCard(): void {
+  $("card-panel").hidden = true;
+}
+
+let confirmTimer: number | undefined;
+
+async function showTexts(): Promise<void> {
+  window.clearTimeout(confirmTimer);
+  closeCard();
+  $("reader").hidden = true;
+  $("texts-view").hidden = false;
+  const texts = await invoke<TextSummary[]>("texts");
+  $("texts").replaceChildren(...texts.map((t) => {
+    const row = document.createElement("li");
+    const title = document.createElement("span");
+    title.className = "title";
+    title.textContent = t.title;
+    title.onclick = () => void openText(t.id).catch(fail);
+    const remove = document.createElement("button");
+    remove.textContent = "✕";
+    // Same two-click confirmation as in the card list.
+    remove.onclick = () => {
+      if (remove.textContent === "✕") {
+        remove.textContent = "удалить?";
+        window.clearTimeout(confirmTimer);
+        confirmTimer = window.setTimeout(() => { remove.textContent = "✕"; }, 3000);
+        return;
+      }
+      invoke("delete_text", { id: t.id }).then(showTexts).catch(fail);
+    };
+    row.append(title, remove);
+    return row;
+  }));
+}
+
+interface ReaderWord { el: HTMLElement; start: number; end: number }
+let readerWords: ReaderWord[] = [];
+
+/** Renders the body so that its text content is unchanged and every word is a span with its offsets. */
+function renderBody(body: string): void {
+  readerWords = [];
+  const nodes: (string | HTMLSpanElement)[] = [];
+  let last = 0;
+  for (const m of body.matchAll(WORD)) {
+    if (m.index > last) nodes.push(body.slice(last, m.index));
+    const span = document.createElement("span");
+    span.className = "word";
+    span.dataset.start = String(m.index);
+    span.dataset.end = String(m.index + m[0].length);
+    span.textContent = m[0];
+    nodes.push(span);
+    readerWords.push({ el: span, start: m.index, end: m.index + m[0].length });
+    last = m.index + m[0].length;
+  }
+  if (last < body.length) nodes.push(body.slice(last));
+  $("reader-body").replaceChildren(...nodes);
+}
+
+let readerText = "";
+
+async function openText(id: number): Promise<void> {
+  const full = await invoke<TextFull>("text", { id });
+  readerText = full.body;
+  closeCard();
+  $("reader-title").textContent = full.title;
+  renderBody(full.body);
+  $("texts-view").hidden = true;
+  $("reader").hidden = false;
+}
+
+$("reader-body").onclick = (event) => {
+  const selection = window.getSelection();
+  if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
+    const range = selection.getRangeAt(0);
+    // Real overlap only: a word that merely touches the range boundary (triple click) is left out.
+    const hit = readerWords.filter(({ el }) => {
+      const wordRange = document.createRange();
+      wordRange.selectNodeContents(el);
+      return wordRange.compareBoundaryPoints(Range.START_TO_END, range) > 0
+        && wordRange.compareBoundaryPoints(Range.END_TO_START, range) < 0;
+    });
+    if (hit.length > 0) {
+      const start = hit[0].start;
+      const end = hit[hit.length - 1].end;
+      openCard(readerText.slice(start, end).replace(/\s+/g, " "), sentenceAround(readerText, start, end));
+      return;
+    }
+  }
+  const target = event.target;
+  if (target instanceof HTMLElement && target.classList.contains("word")) {
+    const start = Number(target.dataset.start);
+    openCard(target.textContent ?? "", sentenceAround(readerText, start, Number(target.dataset.end)));
+  }
+};
+
+$("reader-back").onclick = () => void showTexts().catch(fail);
+$("card-close").onclick = closeCard;
+
+$("text-save").onclick = async () => {
+  const title = $<HTMLInputElement>("text-title");
+  const body = $<HTMLTextAreaElement>("text-body");
+  if (body.value.trim() === "") return;
+  try {
+    await invoke("add_text", { title: title.value.trim(), body: body.value });
+    title.value = "";
+    body.value = "";
+    await showTexts();
+  } catch (error) {
+    fail(error);
+  }
+};
 
 $("show").onclick = show;
 $("say").onclick = () => { if (current) void say(current.back); };

@@ -16,7 +16,7 @@ use tauri::{AppHandle, Manager, State, ipc::Channel, ipc::Response};
 use tokio::sync::oneshot;
 
 use analysis::SuggestionsState;
-use db::{Db, Imported, Item, Queue};
+use db::{Db, Imported, Item, Queue, TextFull, TextSummary};
 use gemini::Profile;
 use talk::TalkEvent;
 use tts::Tts;
@@ -39,33 +39,53 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn text(error: anyhow::Error) -> String {
+fn message(error: anyhow::Error) -> String {
     format!("{error:#}")
 }
 
 #[tauri::command]
 fn queue(app: State<'_, App>) -> Result<Queue, String> {
-    lock(&app.db).queue().map_err(text)
+    lock(&app.db).queue().map_err(message)
 }
 
 #[tauri::command]
 fn rate(app: State<'_, App>, id: String, rating: i64) -> Result<(), String> {
-    lock(&app.db).rate(&id, rating).map_err(text)
+    lock(&app.db).rate(&id, rating).map_err(message)
 }
 
 #[tauri::command]
 fn import(app: State<'_, App>, lines: String) -> Result<Imported, String> {
-    lock(&app.db).import(&lines).map_err(text)
+    lock(&app.db).import(&lines).map_err(message)
 }
 
 #[tauri::command]
 fn items(app: State<'_, App>) -> Result<Vec<Item>, String> {
-    lock(&app.db).items().map_err(text)
+    lock(&app.db).items().map_err(message)
 }
 
 #[tauri::command]
 fn delete(app: State<'_, App>, id: String) -> Result<(), String> {
-    lock(&app.db).delete(&id).map_err(text)
+    lock(&app.db).delete(&id).map_err(message)
+}
+
+#[tauri::command]
+fn add_text(app: State<'_, App>, title: String, body: String) -> Result<TextSummary, String> {
+    lock(&app.db).add_text(&title, &body).map_err(message)
+}
+
+#[tauri::command]
+fn texts(app: State<'_, App>) -> Result<Vec<TextSummary>, String> {
+    lock(&app.db).texts().map_err(message)
+}
+
+#[tauri::command]
+fn text(app: State<'_, App>, id: i64) -> Result<TextFull, String> {
+    lock(&app.db).text(id).map_err(message)
+}
+
+#[tauri::command]
+fn delete_text(app: State<'_, App>, id: i64) -> Result<(), String> {
+    lock(&app.db).delete_text(id).map_err(message)
 }
 
 // `async` keeps speech synthesis off the UI thread.
@@ -79,13 +99,13 @@ fn speak(
     lock(&app.tts)
         .speak(&phrase, &voice, speed)
         .map(Response::new)
-        .map_err(text)
+        .map_err(message)
 }
 
 /// Reads the stored analysis of the latest talk; makes no network call.
 #[tauri::command]
 fn suggest(app: State<'_, App>) -> Result<SuggestionsState, String> {
-    analysis::read(&app.db).map_err(text)
+    analysis::read(&app.db).map_err(message)
 }
 
 /// Marks the latest talk `pending` and analyses it again in the background.
@@ -94,13 +114,13 @@ fn reanalyse(handle: AppHandle, app: State<'_, App>) -> Result<(), String> {
     // The talk `suggest` shows: the latest with a stored row, else the latest with learner lines.
     let session = {
         let db = lock(&app.db);
-        match db.latest_analysed().map_err(text)? {
+        match db.latest_analysed().map_err(message)? {
             Some(session) => Some(session),
-            None => db.latest_session().map_err(text)?,
+            None => db.latest_session().map_err(message)?,
         }
     }
     .ok_or("Сначала поговори: в приложении ещё нет твоих реплик")?;
-    match analysis::prepare(&app.db, &app.running, session).map_err(text)? {
+    match analysis::prepare(&app.db, &app.running, session).map_err(message)? {
         analysis::Prepared::Job(job) => analysis::spawn(handle, vec![job]),
         // Already running: nothing to do.
         analysis::Prepared::Busy => {}
@@ -133,7 +153,7 @@ fn start_talk(
 fn recording(app: State<'_, App>, name: String) -> Result<Response, String> {
     recording::read(&app.recordings, &name)
         .map(Response::new)
-        .map_err(text)
+        .map_err(message)
 }
 
 #[tauri::command]
@@ -174,8 +194,21 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            queue, rate, import, items, delete, speak, suggest, reanalyse, start_talk, stop_talk,
-            recording
+            queue,
+            rate,
+            import,
+            items,
+            delete,
+            speak,
+            suggest,
+            reanalyse,
+            start_talk,
+            stop_talk,
+            recording,
+            add_text,
+            texts,
+            text,
+            delete_text
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the Tauri application");
