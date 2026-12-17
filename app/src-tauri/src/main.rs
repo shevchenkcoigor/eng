@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 
 use analysis::SuggestionsState;
 use db::{Db, Imported, Item, Queue, TextFull, TextSummary};
-use gemini::Profile;
+use gemini::{Profile, WordCard};
 use talk::TalkEvent;
 use tts::Tts;
 
@@ -131,6 +131,29 @@ fn reanalyse(handle: AppHandle, app: State<'_, App>) -> Result<(), String> {
     Ok(())
 }
 
+/// A card for a word of a reading, built by the text model from its sentence.
+/// `level` is the learner's CEFR level, for example `B1`. Makes a network call.
+#[tauri::command]
+async fn explain_word(
+    app: State<'_, App>,
+    word: String,
+    sentence: String,
+    level: String,
+) -> Result<WordCard, String> {
+    let key = gemini::api_key(&app.dirs).map_err(text)?;
+    gemini::explain_word(&key, &word, &sentence, &level)
+        .await
+        .map_err(text)
+}
+
+/// Saves a card from `explain_word` like an import line; an existing front is updated.
+#[tauri::command]
+fn save_word_card(app: State<'_, App>, card: WordCard) -> Result<Imported, String> {
+    lock(&app.db)
+        .save_card(&card.front, &card.back, &card.context)
+        .map_err(text)
+}
+
 #[tauri::command]
 fn start_talk(
     handle: AppHandle,
@@ -202,6 +225,8 @@ fn main() {
             speak,
             suggest,
             reanalyse,
+            explain_word,
+            save_word_card,
             start_talk,
             stop_talk,
             recording,
