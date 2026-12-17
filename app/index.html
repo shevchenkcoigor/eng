@@ -75,11 +75,23 @@
           <button id="reader-back">← К списку</button>
           <h3 id="reader-title"></h3>
           <div id="reader-body"></div>
-          <div id="card-panel" hidden>
-            <p id="card-word"></p>
-            <p id="card-sentence"></p>
-            <p id="card-llm">Здесь появится карточка от ИИ.</p>
-            <button id="card-close">Закрыть</button>
+          <div id="card-popup" role="dialog" aria-label="Карточка слова" hidden>
+            <div class="popup-head">
+              <b id="popup-word"></b>
+              <button id="popup-say-word" title="Произнести слово">🔊</button>
+              <button id="popup-close" title="Закрыть (Esc)">✕</button>
+            </div>
+            <p class="popup-sentence">
+              <span id="popup-sentence"></span>
+              <button id="popup-say-sentence" title="Произнести предложение">🔊</button>
+            </p>
+            <p id="popup-status"></p>
+            <div id="popup-card" hidden>
+              <p id="popup-front"></p>
+              <p id="popup-back"></p>
+              <button id="popup-save">Сохранить</button>
+            </div>
+            <p id="popup-error"></p>
           </div>
         </div>
       </section>
