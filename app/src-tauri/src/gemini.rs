@@ -449,7 +449,7 @@ pub async fn suggest(key: &str, transcript: &str, known: &[&str]) -> Result<Vec<
     Ok(select(parse(&text)?, known))
 }
 
-/// Version of the word-card prompt; bump it on any wording change so cached answers are not reused.
+/// Version of the word-card and translation prompts; bump it on any wording change so cached answers are not reused.
 pub const PROMPT_VERSION: u32 = 1;
 
 /// A card for one word of a reading, built from the sentence it appears in.
@@ -485,30 +485,73 @@ where
     let (word, sentence) = check_word_input(word, sentence, level)?;
     let version = format!("explain_word:v{PROMPT_VERSION}");
     let key = cache::key(&version, &[&word.to_lowercase(), sentence, level]);
-    let hit = lock(db).cache_get(&key);
+    cached(db, &key, is_empty_card, fetch).await
+}
+
+/// A translation of `word` in `sentence` from the cache, or from `fetch` when it is not there.
+///
+/// The key hashes the lower-cased word and the sentence under the prompt version; the level is
+/// not part of it, a translation does not depend on it. Same cache rules as `explain_word_cached`.
+pub async fn translate_cached<F, Fut>(
+    db: &Mutex<Db>,
+    word: &str,
+    sentence: &str,
+    fetch: F,
+) -> Result<Translation>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Translation>>,
+{
+    let (word, sentence) = check_pair(word, sentence)?;
+    let version = format!("translate:v{PROMPT_VERSION}");
+    let key = cache::key(&version, &[&word.to_lowercase(), sentence]);
+    cached(db, &key, is_empty_translation, fetch).await
+}
+
+/// The value under `key` from the cache (a JSON text row), or from `fetch` when it is not there.
+///
+/// The database lock is held only for single table calls, never during `fetch`. A cache
+/// failure is logged and only costs a new request; a stale, damaged or empty row is removed;
+/// an error or an empty value from `fetch` is not stored.
+async fn cached<T, F, Fut>(
+    db: &Mutex<Db>,
+    key: &str,
+    is_empty: fn(&T) -> bool,
+    fetch: F,
+) -> Result<T>
+where
+    T: Serialize + serde::de::DeserializeOwned,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let hit = lock(db).cache_get(key);
     match hit {
-        Ok(Some(Entry::Text(json))) => match serde_json::from_str::<WordCard>(&json) {
-            Ok(card) if !is_empty_card(&card) => return Ok(card),
+        Ok(Some(Entry::Text(json))) => match serde_json::from_str::<T>(&json) {
+            Ok(value) if !is_empty(&value) => return Ok(value),
             // A stale or damaged row: forget it and ask again.
             _ => {
-                if let Err(e) = lock(db).cache_remove(&key) {
-                    eprintln!("cache: could not drop a stale card: {e:#}");
+                if let Err(e) = lock(db).cache_remove(key) {
+                    eprintln!("cache: could not drop a stale row: {e:#}");
                 }
             }
         },
         Ok(_) => {}
         Err(e) => eprintln!("cache: lookup failed, asking the model: {e:#}"),
     }
-    let card = fetch().await?;
-    if !is_empty_card(&card) {
-        let stored = serde_json::to_string(&card)
+    let value = fetch().await?;
+    if !is_empty(&value) {
+        let stored = serde_json::to_string(&value)
             .map_err(anyhow::Error::from)
-            .and_then(|json| lock(db).cache_put(&key, &Entry::Text(json)));
+            .and_then(|json| lock(db).cache_put(key, &Entry::Text(json)));
         if let Err(e) = stored {
-            eprintln!("cache: could not store the card: {e:#}");
+            eprintln!("cache: could not store the answer: {e:#}");
         }
     }
-    Ok(card)
+    Ok(value)
+}
+
+fn is_empty_translation(t: &Translation) -> bool {
+    t.word.trim().is_empty() || t.sentence.trim().is_empty()
 }
 
 fn is_empty_card(card: &WordCard) -> bool {
@@ -613,7 +656,7 @@ pub async fn explain_word(key: &str, word: &str, sentence: &str, level: &str) ->
 }
 
 /// A Russian translation of a word in its sentence and of the whole sentence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Translation {
     /// The word or phrase as it is used in this sentence, a few words.
     pub word: String,
@@ -1088,6 +1131,112 @@ mod tests {
             (
                 1,
                 "8ddc9b9af7678606efed2ce2560b720dd372ecf20d502549bb6c00966dd48231"
+            )
+        );
+    }
+
+    fn tr(word: &str, sentence: &str) -> super::Translation {
+        super::Translation {
+            word: word.to_owned(),
+            sentence: sentence.to_owned(),
+        }
+    }
+
+    async fn translate_ask(
+        db: &TempDb,
+        calls: &std::cell::Cell<u32>,
+        sentence: &str,
+        reply: anyhow::Result<super::Translation>,
+    ) -> anyhow::Result<super::Translation> {
+        super::translate_cached(&db.1, " Bank ", sentence, || async {
+            calls.set(calls.get() + 1);
+            reply
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn translation_is_cached_by_word_and_sentence() {
+        let db = temp_db();
+        let calls = std::cell::Cell::new(0);
+        let first = translate_ask(&db, &calls, S, Ok(tr("берег", "Я сидел на берегу."))).await;
+        let second = translate_ask(&db, &calls, S, Err(anyhow::anyhow!("no call"))).await;
+        assert_eq!(first.unwrap(), second.unwrap());
+        assert_eq!(calls.get(), 1);
+        translate_ask(
+            &db,
+            &calls,
+            "The bank was closed.",
+            Ok(tr("банк", "Банк был закрыт.")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_and_empty_translations_are_not_cached() {
+        let db = temp_db();
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            translate_ask(&db, &calls, S, Err(anyhow::anyhow!("down")))
+                .await
+                .is_err()
+        );
+        translate_ask(&db, &calls, S, Ok(tr(" ", "x")))
+            .await
+            .unwrap();
+        translate_ask(&db, &calls, S, Ok(tr("берег", "Я сидел на берегу.")))
+            .await
+            .unwrap();
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn damaged_translation_row_is_replaced() {
+        let db = temp_db();
+        let key = super::cache::key(
+            &format!("translate:v{}", super::PROMPT_VERSION),
+            &["bank", S],
+        );
+        crate::lock(&db.1)
+            .cache_put(&key, &super::Entry::Text("not json".to_owned()))
+            .unwrap();
+        let calls = std::cell::Cell::new(0);
+        translate_ask(&db, &calls, S, Ok(tr("берег", "Я сидел на берегу.")))
+            .await
+            .unwrap();
+        let again = translate_ask(&db, &calls, S, Err(anyhow::anyhow!("no call"))).await;
+        assert_eq!(again.unwrap().word, "берег");
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_translation_input_makes_no_call() {
+        let db = temp_db();
+        let calls = std::cell::Cell::new(0);
+        let r = super::translate_cached(&db.1, "tree", S, || async {
+            calls.set(calls.get() + 1);
+            Ok(tr("a", "b"))
+        })
+        .await;
+        assert!(r.is_err());
+        assert_eq!(calls.get(), 0);
+    }
+
+    /// Changing the prompt changes this hash: bump `PROMPT_VERSION` and update the hash together.
+    #[test]
+    fn translate_prompt_is_pinned_to_the_version() {
+        use sha2::{Digest, Sha256};
+        let hash: String = Sha256::digest(super::translate_prompt("w", "s"))
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            (super::PROMPT_VERSION, hash.as_str()),
+            (
+                1,
+                "839a8c1b78e3847161c678b183b5c02b7ae5b1e7747d6e2d536f673525d36e9d"
             )
         );
     }
