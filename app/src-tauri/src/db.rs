@@ -9,6 +9,9 @@ use rs_fsrs::{Card, FSRS, Rating, State};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 
+use crate::gemini::{Suggested, Suggestion};
+use crate::mistakes::{EXPIRY_TALKS, REPEAT_THRESHOLD, normalise};
+
 pub mod cache;
 
 /// Cards still in (re)learning are shown this early when nothing else is due, as Anki does.
@@ -368,6 +371,40 @@ impl Db {
         Ok(())
     }
 
+    /// Stores a finished analysis: the cards plus the candidates that reached the threshold, and
+    /// counts the talk's single mistakes. All in one transaction; running it again for the same
+    /// session counts nothing twice.
+    pub fn finish_analysis(&self, session: i64, found: &Suggested) -> Result<()> {
+        self.finish_with(session, found, REPEAT_THRESHOLD, EXPIRY_TALKS)
+    }
+
+    fn finish_with(
+        &self,
+        session: i64,
+        found: &Suggested,
+        threshold: i64,
+        expiry: i64,
+    ) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        let promoted = count_singles(&tx, session, found, threshold)?;
+        let mut cards = found.cards.clone();
+        let mut fronts: HashSet<String> = cards.iter().map(|c| normalise(c.front())).collect();
+        cards.extend(
+            promoted
+                .into_iter()
+                .filter(|c| fronts.insert(normalise(c.front()))),
+        );
+        self.save_analysis(
+            session,
+            AnalysisStatus::Done,
+            &serde_json::to_string(&cards)?,
+            None,
+        )?;
+        expire(&tx, expiry)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn analysis(&self, session: i64) -> Result<Option<Analysis>> {
         let row = self.0.query_row(
             "SELECT status, result, error FROM session_suggestions WHERE session_id = ?1",
@@ -568,6 +605,23 @@ const MIGRATIONS: &[&str] = &[
        last_used_at INTEGER NOT NULL
      );
      CREATE INDEX cache_last_used ON cache(last_used_at);",
+    // 6: single mistakes of talks, hidden until they repeat (see `mistakes`). `back_key` and
+    // `front_key` are the normalised texts. `mistake_candidates.card` is the JSON of the latest
+    // suggestion; `mistake_talks` has one row per talk the mistake appeared in (`session_id` is
+    // `messages.session_id`), so counting is the same for any order and repetition of analyses.
+    // Cards and the review log are not touched.
+    "CREATE TABLE mistake_candidates (
+       back_key TEXT NOT NULL,
+       front_key TEXT NOT NULL,
+       card TEXT NOT NULL,
+       PRIMARY KEY (back_key, front_key)
+     );
+     CREATE TABLE mistake_talks (
+       back_key TEXT NOT NULL,
+       front_key TEXT NOT NULL,
+       session_id INTEGER NOT NULL,
+       PRIMARY KEY (back_key, front_key, session_id)
+     );",
 ];
 
 /// Tables whose row counts must not shrink during a migration (the log is append-only).
@@ -734,6 +788,97 @@ fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<()> {
     verify(&tx, &before).context("migration verification")?;
     tx.commit()?;
     Ok(())
+}
+
+/// Counts the single mistakes of one talk; returns those that reached `threshold` in this talk.
+/// The count is the number of distinct talks recorded for the mistake, so analysing a talk again,
+/// duplicates in one reply and talks finishing out of order all count the same.
+fn count_singles(
+    conn: &Connection,
+    session: i64,
+    found: &Suggested,
+    threshold: i64,
+) -> Result<Vec<Suggestion>> {
+    let shown: HashSet<(String, String)> = found.cards.iter().map(keys).collect();
+    let mut done = HashSet::new();
+    let mut promoted = Vec::new();
+    for single in &found.singles {
+        let (back, front) = keys(single);
+        if back.is_empty() || front.is_empty() || shown.contains(&(back.clone(), front.clone())) {
+            continue;
+        }
+        if !done.insert((back.clone(), front.clone())) {
+            continue;
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO mistake_talks (back_key, front_key, session_id)
+             VALUES (?1, ?2, ?3)",
+            params![back, front, session],
+        )?;
+        let (count, newest): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), MAX(session_id) FROM mistake_talks
+             WHERE back_key = ?1 AND front_key = ?2",
+            [&back, &front],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let card = serde_json::to_string(single)?;
+        if newest == session {
+            conn.execute(
+                "INSERT INTO mistake_candidates (back_key, front_key, card) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(back_key, front_key) DO UPDATE SET card = excluded.card",
+                params![back, front, card],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT OR IGNORE INTO mistake_candidates (back_key, front_key, card)
+                 VALUES (?1, ?2, ?3)",
+                params![back, front, card],
+            )?;
+        }
+        if count >= threshold {
+            promoted.push(single.clone().seen_in(u32::try_from(count)?));
+        }
+    }
+    Ok(promoted)
+}
+
+/// Deletes the candidates not seen for `expiry` of the learner's talks, counted from the newest
+/// talk they appeared in, together with their talk rows.
+fn expire(conn: &Connection, expiry: i64) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT back_key, front_key, MAX(session_id) FROM mistake_talks GROUP BY back_key, front_key",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (back, front, newest) in rows {
+        let since: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT session_id) FROM messages
+             WHERE role = 'learner' AND session_id > ?1",
+            [newest],
+            |r| r.get(0),
+        )?;
+        if since >= expiry {
+            for table in ["mistake_talks", "mistake_candidates"] {
+                conn.execute(
+                    &format!("DELETE FROM {table} WHERE back_key = ?1 AND front_key = ?2"),
+                    [&back, &front],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The normalised `(back, front)` of a suggestion: what counts as the same mistake.
+fn keys(card: &Suggestion) -> (String, String) {
+    (normalise(card.back()), normalise(card.front()))
 }
 
 fn to_rating(value: i64) -> Result<Rating> {
@@ -1024,6 +1169,270 @@ mod tests {
             [],
         );
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn migration_6_adds_candidates_and_keeps_data() {
+        let file = TempDb::new();
+        old_schema(&file.0);
+        {
+            // A database at version 5, as released before this table existed.
+            let conn = Connection::open(&file.0).unwrap();
+            for step in &MIGRATIONS[1..5] {
+                conn.execute_batch(step).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 5).unwrap();
+        }
+        let db = Db::open(&file.0).unwrap();
+        assert_eq!(version(&db), latest());
+        assert_eq!(db.items().unwrap().len(), 2);
+        assert_eq!(candidates(&db), 0);
+        db.finish_analysis(7, &found(&[], &[("a", "b")])).unwrap();
+        assert_eq!(candidates(&db), 1);
+    }
+
+    fn suggestion(front: &str, back: &str) -> Suggestion {
+        serde_json::from_value(serde_json::json!({
+            "front": front, "back": back, "context": "c",
+            "confidence": 0.9, "kind": "mistake",
+        }))
+        .unwrap()
+    }
+
+    /// `singles` and `cards` are `(front, back)` pairs.
+    fn found(cards: &[(&str, &str)], singles: &[(&str, &str)]) -> Suggested {
+        let make = |pairs: &[(&str, &str)]| pairs.iter().map(|(f, b)| suggestion(f, b)).collect();
+        Suggested {
+            cards: make(cards),
+            singles: make(singles),
+        }
+    }
+
+    fn candidates(db: &Db) -> i64 {
+        db.0.query_row("SELECT COUNT(*) FROM mistake_candidates", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn count_of(db: &Db) -> i64 {
+        db.0.query_row("SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(*) AS n FROM mistake_talks GROUP BY back_key, front_key)", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    /// The fronts shown for a session.
+    fn shown(db: &Db, session: i64) -> Vec<String> {
+        let row = db.analysis(session).unwrap().unwrap();
+        let cards: Vec<Suggestion> = serde_json::from_str(&row.result).unwrap();
+        cards.iter().map(|c| c.front().to_owned()).collect()
+    }
+
+    /// A talk of the learner with one line; its id is the session number.
+    fn talk(db: &Db, session: i64) {
+        db.add_message(session, "learner", "hi").unwrap();
+    }
+
+    const SLIP: (&str, &str) = ("я согласен", "I agree");
+
+    #[test]
+    fn same_mistake_in_two_talks_gives_one_suggestion() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        talk(&db, 1);
+        talk(&db, 2);
+        db.finish_analysis(1, &found(&[], &[SLIP])).unwrap();
+        assert!(shown(&db, 1).is_empty());
+        db.finish_analysis(2, &found(&[], &[SLIP])).unwrap();
+        assert_eq!(shown(&db, 2), ["я согласен"]);
+    }
+
+    #[test]
+    fn suggestion_tells_in_how_many_talks_it_was_seen() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        for session in 1..=3 {
+            talk(&db, session);
+        }
+        db.finish_analysis(1, &found(&[], &[SLIP])).unwrap();
+        db.finish_analysis(2, &found(&[], &[SLIP])).unwrap();
+        let seen = |session| {
+            let row = db.analysis(session).unwrap().unwrap();
+            let value: serde_json::Value = serde_json::from_str(&row.result).unwrap();
+            value[0]["seen_in_talks"].clone()
+        };
+        assert_eq!(seen(2), 2);
+        db.finish_analysis(3, &found(&[], &[SLIP])).unwrap();
+        assert_eq!(seen(3), 3);
+        // A mistake repeated inside one talk counts as one.
+        talk(&db, 4);
+        db.finish_analysis(4, &found(&[("другое", "other")], &[]))
+            .unwrap();
+        assert_eq!(seen(4), 1);
+    }
+
+    #[test]
+    fn mistake_in_one_talk_only_gives_nothing() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        talk(&db, 1);
+        db.finish_analysis(1, &found(&[], &[SLIP])).unwrap();
+        assert!(shown(&db, 1).is_empty());
+        assert_eq!(candidates(&db), 1);
+    }
+
+    #[test]
+    fn spelling_variants_are_the_same_mistake_but_wordings_are_not() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        talk(&db, 1);
+        talk(&db, 2);
+        talk(&db, 3);
+        db.finish_analysis(1, &found(&[], &[("Я согласен", "I agree.")]))
+            .unwrap();
+        db.finish_analysis(2, &found(&[], &[("я  согласен!", " i AGREE")]))
+            .unwrap();
+        assert_eq!(shown(&db, 2), ["я  согласен!"]);
+        db.finish_analysis(3, &found(&[], &[("я согласен", "I do agree")]))
+            .unwrap();
+        assert!(shown(&db, 3).is_empty());
+        assert_eq!(candidates(&db), 2);
+    }
+
+    #[test]
+    fn mistake_repeated_inside_one_talk_is_a_card_at_once() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        talk(&db, 1);
+        // The model puts it in `cards` (repeated = true); no candidate is made, even if also listed as single.
+        db.finish_analysis(1, &found(&[SLIP], &[SLIP])).unwrap();
+        assert_eq!(shown(&db, 1), ["я согласен"]);
+        assert_eq!(candidates(&db), 0);
+    }
+
+    #[test]
+    fn promotion_waits_for_the_threshold() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        for session in 1..=3 {
+            talk(&db, session);
+            db.finish_with(session, &found(&[], &[SLIP]), 3, EXPIRY_TALKS)
+                .unwrap();
+        }
+        assert!(shown(&db, 1).is_empty());
+        assert!(shown(&db, 2).is_empty());
+        assert_eq!(shown(&db, 3), ["я согласен"]);
+    }
+
+    #[test]
+    fn counter_grows_once_per_talk() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        talk(&db, 1);
+        // The same mistake twice in one reply is one occurrence.
+        db.finish_analysis(1, &found(&[], &[SLIP, SLIP])).unwrap();
+        assert_eq!(count_of(&db), 1);
+        // Re-analysis of the same talk counts nothing.
+        db.finish_analysis(1, &found(&[], &[SLIP])).unwrap();
+        db.finish_analysis(1, &found(&[], &[SLIP])).unwrap();
+        assert_eq!(count_of(&db), 1);
+        assert!(shown(&db, 1).is_empty());
+    }
+
+    #[test]
+    fn reanalysing_the_promoting_talk_keeps_the_suggestion() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        talk(&db, 1);
+        talk(&db, 2);
+        db.finish_analysis(1, &found(&[], &[SLIP])).unwrap();
+        db.finish_analysis(2, &found(&[], &[SLIP])).unwrap();
+        db.finish_analysis(2, &found(&[], &[SLIP])).unwrap();
+        assert_eq!(shown(&db, 2), ["я согласен"]);
+        assert_eq!(count_of(&db), 2);
+        // An older talk analysed again counts once, and shares the suggestion.
+        db.finish_analysis(1, &found(&[], &[SLIP])).unwrap();
+        assert_eq!(count_of(&db), 2);
+        assert_eq!(shown(&db, 1), ["я согласен"]);
+    }
+
+    #[test]
+    fn talks_finishing_out_of_order_count_the_same() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        talk(&db, 1);
+        talk(&db, 2);
+        db.finish_analysis(2, &found(&[], &[SLIP])).unwrap();
+        assert!(shown(&db, 2).is_empty());
+        db.finish_analysis(1, &found(&[], &[SLIP])).unwrap();
+        assert_eq!(shown(&db, 1), ["я согласен"]);
+        assert_eq!(count_of(&db), 2);
+        assert_eq!(candidates(&db), 1);
+    }
+
+    #[test]
+    fn candidate_expires_after_twenty_talks_without_a_repeat() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        talk(&db, 1);
+        db.finish_analysis(1, &found(&[], &[SLIP])).unwrap();
+        for session in 2..=20 {
+            talk(&db, session);
+            db.finish_analysis(session, &found(&[], &[])).unwrap();
+        }
+        // 19 talks since: still there.
+        assert_eq!(candidates(&db), 1);
+        talk(&db, 21);
+        db.finish_analysis(21, &found(&[], &[])).unwrap();
+        assert_eq!(candidates(&db), 0);
+    }
+
+    #[test]
+    fn repeat_in_the_twentieth_talk_keeps_the_candidate() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        talk(&db, 1);
+        db.finish_analysis(1, &found(&[], &[SLIP])).unwrap();
+        for session in 2..=20 {
+            talk(&db, session);
+        }
+        talk(&db, 21);
+        db.finish_analysis(21, &found(&[], &[SLIP])).unwrap();
+        assert_eq!(shown(&db, 21), ["я согласен"]);
+        assert_eq!(candidates(&db), 1);
+    }
+
+    #[test]
+    fn long_break_without_talks_removes_nothing() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        talk(&db, 1_000);
+        db.finish_analysis(1_000, &found(&[], &[SLIP])).unwrap();
+        // A talk a year later (ids are milliseconds) is one talk, not 20.
+        talk(&db, 1_000 + 365 * 86_400_000);
+        db.finish_analysis(1_000 + 365 * 86_400_000, &found(&[], &[]))
+            .unwrap();
+        assert_eq!(candidates(&db), 1);
+    }
+
+    #[test]
+    fn expiry_leaves_cards_and_review_history() {
+        let file = TempDb::new();
+        let mut db = Db::open(&file.0).unwrap();
+        db.import("a;b;").unwrap();
+        let id = db.items().unwrap()[0].id.clone();
+        db.rate(&id, 3).unwrap();
+        talk(&db, 1);
+        db.finish_analysis(1, &found(&[], &[SLIP])).unwrap();
+        for session in 2..=21 {
+            talk(&db, session);
+        }
+        db.finish_analysis(21, &found(&[], &[])).unwrap();
+        assert_eq!(candidates(&db), 0);
+        assert_eq!(db.items().unwrap().len(), 1);
+        let log: i64 =
+            db.0.query_row("SELECT COUNT(*) FROM review_log", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(log, 1);
     }
 
     #[test]

@@ -318,11 +318,46 @@ pub struct Suggestion {
     context: String,
     confidence: f64,
     kind: Kind,
+    /// In how many talks the mistake appeared; 1 unless it was counted across talks.
+    #[serde(default = "one")]
+    seen_in_talks: u32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 impl Suggestion {
+    /// The same suggestion, marked as seen in `talks` talks.
+    pub fn seen_in(mut self, talks: u32) -> Self {
+        self.seen_in_talks = talks;
+        self
+    }
+
     pub fn front(&self) -> &str {
         &self.front
+    }
+
+    pub fn back(&self) -> &str {
+        &self.back
+    }
+}
+
+/// The outcome of analysing one talk.
+#[derive(Debug, Default)]
+pub struct Suggested {
+    /// Cards to show: confident, repeated or above-level.
+    pub cards: Vec<Suggestion>,
+    /// Confident mistakes made once in the talk: hidden candidates until they repeat in another talk.
+    pub singles: Vec<Suggestion>,
+}
+
+impl From<Vec<Suggestion>> for Suggested {
+    fn from(cards: Vec<Suggestion>) -> Self {
+        Self {
+            cards,
+            singles: Vec::new(),
+        }
     }
 }
 
@@ -354,7 +389,12 @@ fn parse(text: &str) -> Result<Vec<Candidate>> {
     let items: Vec<Value> = serde_json::from_str(text)?;
     Ok(items
         .into_iter()
-        .filter_map(|item| serde_json::from_value(item).ok())
+        .filter_map(|item| serde_json::from_value::<Candidate>(item).ok())
+        .map(|mut c| {
+            // Counted by the app, never taken from the model.
+            c.card.seen_in_talks = 1;
+            c
+        })
         .collect())
 }
 
@@ -373,6 +413,24 @@ fn select(candidates: Vec<Candidate>, known: &[&str]) -> Vec<Suggestion> {
     kept.retain(|card| seen.insert(card.front.trim().to_lowercase()));
     kept.truncate(MAX_CARDS);
     kept
+}
+
+/// Confident mistakes that happened once in the session and are not in `known`, one per front.
+fn singles(candidates: &[Candidate], known: &[&str]) -> Vec<Suggestion> {
+    let mut seen: std::collections::HashSet<String> = known
+        .iter()
+        .map(|front| front.trim().to_lowercase())
+        .collect();
+    candidates
+        .iter()
+        .filter(|c| {
+            c.card.kind == Kind::Mistake
+                && !c.repeated
+                && (MIN_CONFIDENCE..=1.0).contains(&c.card.confidence)
+        })
+        .map(|c| c.card.clone())
+        .filter(|card| seen.insert(card.front.trim().to_lowercase()))
+        .collect()
 }
 
 /// Why one model request failed; only a transient failure is worth a second try.
@@ -415,9 +473,9 @@ where
     }
 }
 
-/// Asks the text model for cards and filters its reply; see `select`.
+/// Asks the text model for cards and filters its reply; see `select` and `singles`.
 /// Transient failures are retried with back-off, see `retry`.
-pub async fn suggest(key: &str, transcript: &str, known: &[&str]) -> Result<Vec<Suggestion>> {
+pub async fn suggest(key: &str, transcript: &str, known: &[&str]) -> Result<Suggested> {
     let prompt = format!(
         "{} Do not repeat these existing fronts: {}\n\n{transcript}",
         extract_prompt(),
@@ -446,7 +504,12 @@ pub async fn suggest(key: &str, transcript: &str, known: &[&str]) -> Result<Vec<
         request_text("suggest", key, &body, transcript.len())
     })
     .await?;
-    Ok(select(parse(&text)?, known))
+    let candidates = parse(&text)?;
+    let singles = singles(&candidates, known);
+    Ok(Suggested {
+        cards: select(candidates, known),
+        singles,
+    })
 }
 
 /// Version of the word-card prompt; bump it on any wording change so cached answers are not reused.
@@ -1120,6 +1183,10 @@ mod tests {
         select(parse(reply).unwrap(), known)
     }
 
+    fn run_singles(reply: &str, known: &[&str]) -> Vec<Suggestion> {
+        singles(&parse(reply).unwrap(), known)
+    }
+
     fn fronts(cards: &[Suggestion]) -> Vec<&str> {
         cards.iter().map(|c| c.front.as_str()).collect()
     }
@@ -1144,6 +1211,37 @@ mod tests {
         let cards = run(SESSION, &[]);
         assert_eq!(fronts(&cards), ["я согласен", "неохотный"]);
         assert_eq!(cards[1].kind, Kind::Question);
+    }
+
+    #[test]
+    fn single_confident_mistakes_are_kept_as_candidates() {
+        let found = run_singles(SESSION, &[]);
+        assert_eq!(fronts(&found), ["одноразовая ошибка"]);
+    }
+
+    #[test]
+    fn candidates_skip_known_low_confidence_and_duplicates() {
+        let one = |front: &str, confidence: f64| {
+            format!(
+                r#"{{"front":"{front}","back":"b","context":"c","confidence":{confidence},
+                "kind":"mistake","repeated":false,"above_level":false}}"#
+            )
+        };
+        let reply = format!(
+            "[{}, {}, {}, {}]",
+            one("known", 0.9),
+            one("low", 0.5),
+            one("Dup", 0.9),
+            one(" dup ", 0.8)
+        );
+        assert_eq!(fronts(&run_singles(&reply, &["Known"])), ["Dup"]);
+    }
+
+    #[test]
+    fn model_cannot_set_seen_in_talks() {
+        let reply = r#"[{"front":"a","back":"b","context":"c","confidence":0.9,
+            "kind":"vocabulary","above_level":true,"seen_in_talks":5}]"#;
+        assert_eq!(run(reply, &[])[0].seen_in_talks, 1);
     }
 
     #[test]
@@ -1353,7 +1451,7 @@ Tutor: Oh nice, what else did you buy there?\n"
             ));
         }
         match suggest(&key, &transcript, &["hello"]).await {
-            Ok(cards) => eprintln!("measure: {} cards", cards.len()),
+            Ok(found) => eprintln!("measure: {} cards", found.cards.len()),
             Err(e) => eprintln!("measure: failed: {e:#}"),
         }
     }

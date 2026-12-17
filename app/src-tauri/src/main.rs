@@ -5,6 +5,7 @@ mod assets;
 mod audio;
 mod db;
 mod gemini;
+mod mistakes;
 mod recording;
 mod talk;
 mod tts;
