@@ -13,6 +13,7 @@
         <button data-tab="read">Чтение</button>
         <button data-tab="add">Добавить</button>
         <button data-tab="list">Карточки</button>
+        <button data-tab="youtube">YouTube</button>
         <button data-tab="settings">Настройки</button>
       </nav>
       <select id="voice">
@@ -118,6 +119,16 @@
         <p>Настройки сохраняются сами и действуют со следующего разговора.</p>
       </section>
       <section id="list" hidden><ul id="items"></ul></section>
+      <section id="youtube" hidden>
+        <input id="yt-url" type="text" placeholder="Ссылка на видео YouTube" />
+        <button id="yt-load">Загрузить</button>
+        <div id="yt-player"></div>
+        <p id="yt-state"></p>
+        <p id="yt-note"></p>
+        <p id="yt-subs"></p>
+        <p id="yt-cue"></p>
+        <ul id="yt-transcript"></ul>
+      </section>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

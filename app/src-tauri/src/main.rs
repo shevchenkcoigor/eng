@@ -10,6 +10,7 @@ mod mistakes;
 mod recording;
 mod talk;
 mod tts;
+mod youtube;
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -88,6 +89,14 @@ fn text(app: State<'_, App>, id: i64) -> Result<TextFull, String> {
 #[tauri::command]
 fn delete_text(app: State<'_, App>, id: i64) -> Result<(), String> {
     lock(&app.db).delete_text(id).map_err(message)
+}
+
+/// English subtitles of a YouTube video (URL or id), run through `yt-dlp` off the UI thread.
+#[tauri::command]
+async fn youtube_subtitles(url: String) -> Result<Vec<youtube::Cue>, String> {
+    tauri::async_runtime::spawn_blocking(move || youtube::subtitles(&url))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 // `async` keeps speech synthesis off the UI thread.
@@ -287,7 +296,8 @@ fn main() {
             add_text,
             texts,
             text,
-            delete_text
+            delete_text,
+            youtube_subtitles
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the Tauri application");

@@ -3,6 +3,7 @@ import "./style.css";
 import { placePopup, wordsInRange } from "./popup";
 import { beginSave, CLOSED, close, endSave, isSaving, open as openPopup, request, requestTranslation, settleTranslation, type PopupState, popupKey, settle } from "./popup-state";
 import { sentenceAround, WORD } from "./sentence";
+import { closeYoutube, initYoutube } from "./youtube";
 
 interface Item { id: string; front: string; back: string; context: string }
 interface Queue { card: Item | null; intervals: string[]; due: number; total: number }
@@ -399,18 +400,24 @@ $("accept").onclick = async () => {
   }
 };
 
+let currentTab: string | undefined = document.querySelector<HTMLButtonElement>("nav button.active")?.dataset.tab;
 for (const tab of document.querySelectorAll<HTMLButtonElement>("nav button")) {
   tab.onclick = () => {
     tab.blur();
+    const leftYoutube = currentTab === "youtube" && tab.dataset.tab !== "youtube";
+    currentTab = tab.dataset.tab;
     stopPolling();
     document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b === tab));
     document.querySelectorAll<HTMLElement>("main section").forEach((s) => { s.hidden = s.id !== tab.dataset.tab; });
     if (tab.dataset.tab !== "talk") clearClips();
+    if (leftYoutube) closeYoutube();
     if (tab.dataset.tab === "review") next().catch(fail);
     if (tab.dataset.tab === "read") showTexts().catch(fail);
     if (tab.dataset.tab === "list") list().catch(fail);
   };
 }
+
+initYoutube();
 
 interface TextSummary { id: number; title: string; createdAt: number }
 interface TextFull { id: number; title: string; body: string }
