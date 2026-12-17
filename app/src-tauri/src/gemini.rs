@@ -618,12 +618,13 @@ fn parse_translation(text: &str) -> Result<Translation> {
     })
 }
 
-/// Translates `word` and its `sentence` into Russian, with the same retries as `explain_word`.
-pub async fn translate(key: &str, word: &str, sentence: &str) -> Result<Translation> {
-    let (word, sentence) = check_pair(word, sentence)?;
-    let body = json!({
+/// The `translate` request body. Thinking is kept at the minimum (the flash-lite model cannot turn it
+/// off): a short translation gains nothing from it, unlike `explain_word` and `suggest`.
+fn translate_body(word: &str, sentence: &str) -> Value {
+    json!({
         "contents": [{"parts": [{"text": translate_prompt(word, sentence)}]}],
         "generationConfig": {
+            "thinkingConfig": {"thinkingLevel": "minimal"},
             "responseMimeType": "application/json",
             "responseSchema": {
                 "type": "OBJECT",
@@ -634,7 +635,13 @@ pub async fn translate(key: &str, word: &str, sentence: &str) -> Result<Translat
                 "required": ["word", "sentence"],
             },
         },
-    });
+    })
+}
+
+/// Translates `word` and its `sentence` into Russian, with the same retries as `explain_word`.
+pub async fn translate(key: &str, word: &str, sentence: &str) -> Result<Translation> {
+    let (word, sentence) = check_pair(word, sentence)?;
+    let body = translate_body(word, sentence);
     let text = retry("translate", BASE_PAUSE, || {
         request_text("translate", key, &body, sentence.len())
     })
@@ -801,6 +808,20 @@ mod tests {
         assert!(escaped.contains("\\n") && escaped.contains("\\\""));
         assert_eq!(data.lines().count(), 2, "raw newline leaked into {data}");
         assert!(!data.contains("\"hi\"."), "unescaped quote in {data}");
+    }
+
+    #[test]
+    fn translate_body_minimises_thinking() {
+        let body = super::translate_body("bank", "I sat on the bank.");
+        let config = &body["generationConfig"];
+        assert_eq!(config["thinkingConfig"]["thinkingLevel"], "minimal");
+        assert!(config["thinkingConfig"].get("thinkingBudget").is_none());
+        assert!(config.get("thinkingBudget").is_none());
+        assert_eq!(config["responseMimeType"], "application/json");
+        assert_eq!(
+            config["responseSchema"]["required"],
+            serde_json::json!(["word", "sentence"])
+        );
     }
 
     #[test]
