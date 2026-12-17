@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 
 use crate::gemini::{Suggested, Suggestion};
+use crate::log;
 use crate::mistakes::{EXPIRY_TALKS, REPEAT_THRESHOLD, normalise};
 
 pub mod cache;
@@ -374,7 +375,10 @@ impl Db {
     /// Stores a finished analysis: the cards plus the candidates that reached the threshold, and
     /// counts the talk's single mistakes. All in one transaction; running it again for the same
     /// session counts nothing twice.
-    pub fn finish_analysis(&self, session: i64, found: &Suggested) -> Result<()> {
+    ///
+    /// Returns the log lines about the counting. They are not written here: the caller writes
+    /// them after the transaction is committed and the database lock is released.
+    pub fn finish_analysis(&self, session: i64, found: &Suggested) -> Result<Vec<String>> {
         self.finish_with(session, found, REPEAT_THRESHOLD, EXPIRY_TALKS)
     }
 
@@ -384,9 +388,10 @@ impl Db {
         found: &Suggested,
         threshold: i64,
         expiry: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let tx = self.0.unchecked_transaction()?;
-        let promoted = count_singles(&tx, session, found, threshold)?;
+        let mut lines = Vec::new();
+        let promoted = count_singles(&tx, session, found, threshold, &mut lines)?;
         let mut cards = found.cards.clone();
         let mut fronts: HashSet<String> = cards.iter().map(|c| normalise(c.front())).collect();
         cards.extend(
@@ -402,7 +407,7 @@ impl Db {
         )?;
         expire(&tx, expiry)?;
         tx.commit()?;
-        Ok(())
+        Ok(lines)
     }
 
     pub fn analysis(&self, session: i64) -> Result<Option<Analysis>> {
@@ -790,7 +795,8 @@ fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Counts the single mistakes of one talk; returns those that reached `threshold` in this talk.
+/// Counts the single mistakes of one talk; returns those that reached `threshold` in this talk
+/// and adds one log line per single to `lines`.
 /// The count is the number of distinct talks recorded for the mistake, so analysing a talk again,
 /// duplicates in one reply and talks finishing out of order all count the same.
 fn count_singles(
@@ -798,16 +804,28 @@ fn count_singles(
     session: i64,
     found: &Suggested,
     threshold: i64,
+    lines: &mut Vec<String>,
 ) -> Result<Vec<Suggestion>> {
     let shown: HashSet<(String, String)> = found.cards.iter().map(keys).collect();
     let mut done = HashSet::new();
     let mut promoted = Vec::new();
     for single in &found.singles {
         let (back, front) = keys(single);
-        if back.is_empty() || front.is_empty() || shown.contains(&(back.clone(), front.clone())) {
-            continue;
-        }
-        if !done.insert((back.clone(), front.clone())) {
+        let skip = if back.is_empty() || front.is_empty() {
+            Some("empty key")
+        } else if shown.contains(&(back.clone(), front.clone())) {
+            Some("already a card of this talk")
+        } else if !done.insert((back.clone(), front.clone())) {
+            Some("same mistake twice in this talk")
+        } else {
+            None
+        };
+        if let Some(reason) = skip {
+            lines.push(format!(
+                "session={session} single front_key={} back_key={} skipped: {reason}",
+                log::short(&front),
+                log::short(&back)
+            ));
             continue;
         }
         conn.execute(
@@ -835,6 +853,12 @@ fn count_singles(
                 params![back, front, card],
             )?;
         }
+        lines.push(format!(
+            "session={session} single front_key={} back_key={} talks={count} threshold={threshold} promoted={}",
+            log::short(&front),
+            log::short(&back),
+            count >= threshold
+        ));
         if count >= threshold {
             promoted.push(single.clone().seen_in(u32::try_from(count)?));
         }
@@ -1205,6 +1229,7 @@ mod tests {
         Suggested {
             cards: make(cards),
             singles: make(singles),
+            trace: Vec::new(),
         }
     }
 
@@ -1268,6 +1293,49 @@ mod tests {
         db.finish_analysis(4, &found(&[("другое", "other")], &[]))
             .unwrap();
         assert_eq!(seen(4), 1);
+    }
+
+    #[test]
+    fn log_lines_say_why_a_single_was_skipped_or_counted() {
+        let file = TempDb::new();
+        let db = Db::open(&file.0).unwrap();
+        talk(&db, 1);
+        let lines = db
+            .finish_analysis(
+                1,
+                &found(
+                    &[("карта", "card")],
+                    &[
+                        ("???", "!!!"),
+                        ("карта", "Card."),
+                        SLIP,
+                        SLIP,
+                        ("другая", "other"),
+                    ],
+                ),
+            )
+            .unwrap();
+        let text = lines.join("\n");
+        assert!(text.contains("skipped: empty key"), "{text}");
+        assert!(
+            text.contains("skipped: already a card of this talk"),
+            "{text}"
+        );
+        assert!(
+            text.contains("skipped: same mistake twice in this talk"),
+            "{text}"
+        );
+        assert!(
+            text.contains("talks=1 threshold=2 promoted=false"),
+            "{text}"
+        );
+        assert_eq!(lines.len(), 5, "{text}");
+        talk(&db, 2);
+        let lines = db.finish_analysis(2, &found(&[], &[SLIP])).unwrap();
+        assert!(
+            lines[0].contains("talks=2 threshold=2 promoted=true"),
+            "{lines:?}"
+        );
     }
 
     #[test]

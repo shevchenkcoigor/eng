@@ -350,13 +350,15 @@ pub struct Suggested {
     pub cards: Vec<Suggestion>,
     /// Confident mistakes made once in the talk: hidden candidates until they repeat in another talk.
     pub singles: Vec<Suggestion>,
+    /// One line per item of the model reply: what it was and where it went. For the log only.
+    pub trace: Vec<String>,
 }
 
 impl From<Vec<Suggestion>> for Suggested {
     fn from(cards: Vec<Suggestion>) -> Self {
         Self {
             cards,
-            singles: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -398,38 +400,159 @@ fn parse(text: &str) -> Result<Vec<Candidate>> {
         .collect())
 }
 
-/// Keeps confident, repeated or above-level cards that are not in `known`, best first, up to `MAX_CARDS`.
-fn select(candidates: Vec<Candidate>, known: &[&str]) -> Vec<Suggestion> {
-    let mut seen: std::collections::HashSet<String> = known
-        .iter()
-        .map(|front| front.trim().to_lowercase())
-        .collect();
-    let mut kept: Vec<Suggestion> = candidates
-        .into_iter()
-        .filter(|c| (MIN_CONFIDENCE..=1.0).contains(&c.card.confidence) && c.worth_keeping())
-        .map(|c| c.card)
-        .collect();
-    kept.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
-    kept.retain(|card| seen.insert(card.front.trim().to_lowercase()));
-    kept.truncate(MAX_CARDS);
-    kept
+/// Where one item of the model reply went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// Shown as a card.
+    Card,
+    /// A confident mistake made once: a hidden candidate.
+    Single,
+    Dropped(Reason),
 }
 
-/// Confident mistakes that happened once in the session and are not in `known`, one per front.
-fn singles(candidates: &[Candidate], known: &[&str]) -> Vec<Suggestion> {
-    let mut seen: std::collections::HashSet<String> = known
+/// Why an item was dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    RecognitionError,
+    LowConfidence,
+    KnownCard,
+    /// A vocabulary item or question the model did not mark as above the learner's level.
+    NotAboveLevel,
+    /// The same front as a better or earlier item.
+    Duplicate,
+    /// Fine, but the session already has `MAX_CARDS` better cards.
+    OverCardCap,
+}
+
+impl std::fmt::Display for Fate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Card => "card",
+            Self::Single => "single",
+            Self::Dropped(Reason::RecognitionError) => "dropped: recognition_error",
+            Self::Dropped(Reason::LowConfidence) => "dropped: low confidence",
+            Self::Dropped(Reason::KnownCard) => "dropped: known card",
+            Self::Dropped(Reason::NotAboveLevel) => "dropped: not above level",
+            Self::Dropped(Reason::Duplicate) => "dropped: duplicate",
+            Self::Dropped(Reason::OverCardCap) => "dropped: over the card cap",
+        })
+    }
+}
+
+/// The decision for every item of a reply: the one place where the rules live.
+#[derive(Debug)]
+struct Verdicts {
+    /// One per candidate, in reply order.
+    fates: Vec<Fate>,
+    /// Indices of the cards, best first.
+    cards: Vec<usize>,
+    /// Indices of the single mistakes, in reply order.
+    singles: Vec<usize>,
+}
+
+fn front_key(front: &str) -> String {
+    front.trim().to_lowercase()
+}
+
+/// Decides what happens to each item. Cards are confident, repeated (mistakes) or above-level
+/// (vocabulary, questions) items not in `known`, best first, one per front, up to `MAX_CARDS`.
+/// Singles are confident mistakes made once, one per front.
+fn classify(candidates: &[Candidate], known: &[&str]) -> Verdicts {
+    let known: std::collections::HashSet<String> = known.iter().map(|f| front_key(f)).collect();
+    // Items that pass the first checks, split by where they want to go.
+    let mut wants_card = Vec::new();
+    let mut wants_single = Vec::new();
+    let mut fates: Vec<Fate> = candidates
         .iter()
-        .map(|front| front.trim().to_lowercase())
+        .enumerate()
+        .map(|(i, c)| {
+            if c.card.kind == Kind::RecognitionError {
+                Fate::Dropped(Reason::RecognitionError)
+            } else if !(MIN_CONFIDENCE..=1.0).contains(&c.card.confidence) {
+                Fate::Dropped(Reason::LowConfidence)
+            } else if known.contains(&front_key(&c.card.front)) {
+                Fate::Dropped(Reason::KnownCard)
+            } else if c.card.kind == Kind::Mistake && !c.repeated {
+                wants_single.push(i);
+                Fate::Single
+            } else if c.worth_keeping() {
+                wants_card.push(i);
+                Fate::Card
+            } else {
+                Fate::Dropped(Reason::NotAboveLevel)
+            }
+        })
         .collect();
+    wants_card.sort_by(|&a, &b| {
+        candidates[b]
+            .card
+            .confidence
+            .total_cmp(&candidates[a].card.confidence)
+    });
+    let mut seen = std::collections::HashSet::new();
+    let mut cards = Vec::new();
+    for i in wants_card {
+        if !seen.insert(front_key(&candidates[i].card.front)) {
+            fates[i] = Fate::Dropped(Reason::Duplicate);
+        } else if cards.len() >= MAX_CARDS {
+            fates[i] = Fate::Dropped(Reason::OverCardCap);
+        } else {
+            cards.push(i);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut singles = Vec::new();
+    for i in wants_single {
+        if seen.insert(front_key(&candidates[i].card.front)) {
+            singles.push(i);
+        } else {
+            fates[i] = Fate::Dropped(Reason::Duplicate);
+        }
+    }
+    Verdicts {
+        fates,
+        cards,
+        singles,
+    }
+}
+
+/// The cards of a reply; see `classify`.
+#[cfg(test)]
+fn select(candidates: Vec<Candidate>, known: &[&str]) -> Vec<Suggestion> {
+    let verdicts = classify(&candidates, known);
+    pick(&candidates, &verdicts.cards)
+}
+
+/// The single mistakes of a reply; see `classify`.
+#[cfg(test)]
+fn singles(candidates: &[Candidate], known: &[&str]) -> Vec<Suggestion> {
+    let verdicts = classify(candidates, known);
+    pick(candidates, &verdicts.singles)
+}
+
+fn pick(candidates: &[Candidate], indices: &[usize]) -> Vec<Suggestion> {
+    indices
+        .iter()
+        .map(|&i| candidates[i].card.clone())
+        .collect()
+}
+
+/// One log line per reply item: its facts and its fate (`card`, `single` or `dropped: <reason>`).
+fn trace(candidates: &[Candidate], verdicts: &Verdicts) -> Vec<String> {
     candidates
         .iter()
-        .filter(|c| {
-            c.card.kind == Kind::Mistake
-                && !c.repeated
-                && (MIN_CONFIDENCE..=1.0).contains(&c.card.confidence)
+        .zip(&verdicts.fates)
+        .map(|(c, fate)| {
+            format!(
+                "item kind={:?} confidence={:.2} repeated={} above_level={} front={} back={} -> {fate}",
+                c.card.kind,
+                c.card.confidence,
+                c.repeated,
+                c.above_level,
+                crate::log::short(&c.card.front),
+                crate::log::short(&c.card.back),
+            )
         })
-        .map(|c| c.card.clone())
-        .filter(|card| seen.insert(card.front.trim().to_lowercase()))
         .collect()
 }
 
@@ -504,11 +627,18 @@ pub async fn suggest(key: &str, transcript: &str, known: &[&str]) -> Result<Sugg
         request_text("suggest", key, &body, transcript.len())
     })
     .await?;
+    let raw = serde_json::from_str::<Vec<Value>>(&text).map_or(0, |items| items.len());
     let candidates = parse(&text)?;
-    let singles = singles(&candidates, known);
+    let verdicts = classify(&candidates, known);
+    let mut lines = vec![format!(
+        "model returned {raw} items, {} readable",
+        candidates.len()
+    )];
+    lines.extend(trace(&candidates, &verdicts));
     Ok(Suggested {
-        cards: select(candidates, known),
-        singles,
+        cards: pick(&candidates, &verdicts.cards),
+        singles: pick(&candidates, &verdicts.singles),
+        trace: lines,
     })
 }
 
@@ -1235,6 +1365,88 @@ mod tests {
             one(" dup ", 0.8)
         );
         assert_eq!(fronts(&run_singles(&reply, &["Known"])), ["Dup"]);
+    }
+
+    fn item(front: &str, confidence: f64, kind: &str, repeated: bool, above: bool) -> String {
+        format!(
+            r#"{{"front":"{front}","back":"b","context":"c","confidence":{confidence},
+            "kind":"{kind}","repeated":{repeated},"above_level":{above}}}"#
+        )
+    }
+
+    /// The trace of a reply: the fate of each item, in reply order.
+    fn fates_of(items: &[String], known: &[&str]) -> Vec<String> {
+        let candidates = parse(&format!("[{}]", items.join(","))).unwrap();
+        let verdicts = classify(&candidates, known);
+        trace(&candidates, &verdicts)
+            .iter()
+            .map(|l| l.rsplit("-> ").next().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn trace_names_where_each_item_went() {
+        let candidates = parse(SESSION).unwrap();
+        let verdicts = classify(&candidates, &["фраза"]);
+        let ends: Vec<String> = verdicts.fates.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            ends,
+            [
+                "card",
+                "card",
+                "dropped: recognition_error",
+                "single",
+                "dropped: low confidence"
+            ]
+        );
+    }
+
+    #[test]
+    fn same_front_keeps_the_more_confident_even_when_it_comes_second() {
+        let items = [
+            item("Дубль", 0.75, "vocabulary", false, true),
+            item("дубль ", 0.95, "vocabulary", false, true),
+        ];
+        let reply = format!("[{}]", items.join(","));
+        assert_eq!(run(&reply, &[])[0].confidence, 0.95);
+        assert_eq!(fates_of(&items, &[]), ["dropped: duplicate", "card"]);
+    }
+
+    #[test]
+    fn items_beyond_the_cap_say_so_and_duplicates_stay_duplicates() {
+        let mut items: Vec<String> = (0..MAX_CARDS + 2)
+            .map(|i| item(&format!("f{i}"), 0.9, "vocabulary", false, true))
+            .collect();
+        // A copy of a kept card, below the cap line in confidence.
+        items.push(item("f0", 0.71, "vocabulary", false, true));
+        let fates = fates_of(&items, &[]);
+        assert_eq!(fates.iter().filter(|f| *f == "card").count(), MAX_CARDS);
+        assert_eq!(fates[MAX_CARDS], "dropped: over the card cap");
+        assert_eq!(fates[MAX_CARDS + 1], "dropped: over the card cap");
+        assert_eq!(fates[MAX_CARDS + 2], "dropped: duplicate");
+    }
+
+    #[test]
+    fn vocabulary_below_the_learners_level_is_named() {
+        let items = [
+            item("a", 0.9, "vocabulary", false, false),
+            item("b", 0.9, "question", false, false),
+            item("c", 0.9, "mistake", true, false),
+            item("d", 0.9, "mistake", false, false),
+            item("d", 0.8, "mistake", false, false),
+            item("known", 0.9, "mistake", false, false),
+        ];
+        assert_eq!(
+            fates_of(&items, &["Known"]),
+            [
+                "dropped: not above level",
+                "dropped: not above level",
+                "card",
+                "single",
+                "dropped: duplicate",
+                "dropped: known card"
+            ]
+        );
     }
 
     #[test]

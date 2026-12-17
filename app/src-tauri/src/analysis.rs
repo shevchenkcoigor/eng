@@ -118,16 +118,55 @@ where
         .catch_unwind()
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the analysis stopped unexpectedly")));
-    let db = lock(db);
-    match outcome {
-        Ok(found) => db.finish_analysis(session, &found),
-        Err(e) => db.save_analysis(
-            session,
-            AnalysisStatus::Failed,
-            "[]",
-            Some(&format!("{e:#}")),
-        ),
+    // Log lines are collected and written after the database lock is released.
+    let mut lines = Vec::new();
+    let stored = {
+        let db = lock(db);
+        match outcome {
+            Ok(found) => {
+                lines.push(format!(
+                    "session={session} analysis: cards={} singles={}",
+                    found.cards.len(),
+                    found.singles.len()
+                ));
+                lines.extend(
+                    found
+                        .trace
+                        .iter()
+                        .map(|line| format!("session={session} {line}")),
+                );
+                match db.finish_analysis(session, &found) {
+                    Ok(more) => {
+                        lines.extend(more);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        lines.push(format!(
+                            "session={session} analysis not stored: {}",
+                            crate::log::flat(&format!("{e:#}"))
+                        ));
+                        Err(e)
+                    }
+                }
+            }
+            Err(e) => {
+                lines.push(format!(
+                    "session={session} analysis failed: {}",
+                    crate::log::flat(&format!("{e:#}"))
+                ));
+                db.save_analysis(
+                    session,
+                    AnalysisStatus::Failed,
+                    "[]",
+                    Some(&format!("{e:#}")),
+                )
+            }
+        }
+    };
+    for line in &lines {
+        crate::log::line(line);
     }
+    stored
 }
 
 /// Runs the jobs one after another, so a restart does not fire many paid requests at once.
@@ -368,6 +407,7 @@ mod tests {
         let slip = || Suggested {
             cards: Vec::new(),
             singles: vec![card("я согласен")],
+            trace: Vec::new(),
         };
         analyse(&db, &run, 1, &calls, Ok(slip())).await;
         assert!(fronts(&read(&db).unwrap()).is_empty());
