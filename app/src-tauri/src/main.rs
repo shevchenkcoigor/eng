@@ -150,17 +150,20 @@ async fn explain_word(
 }
 
 /// A Russian translation of a word in its sentence and of the whole sentence.
-/// Only a translation: no card, nothing saved. Makes a network call.
+/// Only a translation: no card saved. Makes a network call unless the same word and sentence
+/// are in the cache.
 #[tauri::command]
 async fn translate(
     app: State<'_, App>,
     word: String,
     sentence: String,
 ) -> Result<Translation, String> {
-    let key = gemini::api_key(&app.dirs).map_err(message)?;
-    gemini::translate(&key, &word, &sentence)
-        .await
-        .map_err(message)
+    gemini::translate_cached(&app.db, &word, &sentence, || async {
+        let key = gemini::api_key(&app.dirs)?;
+        gemini::translate(&key, &word, &sentence).await
+    })
+    .await
+    .map_err(message)
 }
 
 /// Saves a card from `explain_word` like an import line; an existing front is updated.
