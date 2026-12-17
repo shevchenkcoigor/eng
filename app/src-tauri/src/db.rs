@@ -1185,6 +1185,28 @@ mod tests {
     }
 
     #[test]
+    fn no_backup_for_newer_database_with_data() {
+        let dir = TempDir::new();
+        let path = dir.0.join("cards.db");
+        old_schema(&path);
+        {
+            // Tables and rows exist, so only the version check can skip the backup.
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(
+                None,
+                "user_version",
+                i64::try_from(MIGRATIONS.len() + 1).unwrap(),
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let err = Db::open(&path).err().expect("a newer database is refused");
+        assert!(err.downcast_ref::<OpenError>().is_some(), "{err:#}");
+        assert!(backups(&dir.0, "cards.db").is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
     fn backup_keeps_three_newest_of_this_database_only() {
         let dir = TempDir::new();
         let path = dir.0.join("cards.db");
