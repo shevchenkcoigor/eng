@@ -1,7 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import "./style.css";
 import { placePopup, wordsInRange } from "./popup";
-import { beginSave, CLOSED, close, endSave, isSaving, open as openPopup, request, type PopupState, popupKey, settle } from "./popup-state";
+import { beginSave, CLOSED, close, endSave, isSaving, open as openPopup, request, requestTranslation, settleTranslation, type PopupState, popupKey, settle } from "./popup-state";
 import { sentenceAround, WORD } from "./sentence";
 
 interface Item { id: string; front: string; back: string; context: string }
@@ -410,6 +410,7 @@ interface TextSummary { id: number; title: string; createdAt: number }
 interface TextFull { id: number; title: string; body: string }
 
 interface WordCard { front: string; back: string; context: string }
+interface Translation { word: string; sentence: string }
 interface Imported { added: number; updated: number }
 
 const popup = $("card-popup");
@@ -437,11 +438,25 @@ function setPopupError(text: string): void {
   placeCard();
 }
 
+/** Changes the text of a button but keeps its "$" marker. */
+function setLabel(button: HTMLElement, text: string): void {
+  const label = button.querySelector(".label");
+  if (label) label.textContent = text;
+  button.setAttribute("aria-label", `${text}. Платный запрос к Gemini`);
+}
+
 function renderCard(): void {
-  $("popup-status").textContent = popupLogic.phase === "loading" ? "Загружаю карточку…" : popupLogic.saved ? popupSaved : "";
+  $("popup-status").textContent = [
+    popupLogic.translation === "loading" ? "Перевожу…" : "",
+    popupLogic.phase === "loading" ? "Загружаю карточку…" : "",
+    popupLogic.saved ? popupSaved : "",
+  ].filter(Boolean).join(" · ");
+  const translate = $<HTMLButtonElement>("popup-translate");
+  translate.hidden = popupLogic.translation !== "idle" && popupLogic.translation !== "error";
+  setLabel(translate, popupLogic.translation === "error" ? "Повторить перевод" : "Перевести");
   const create = $<HTMLButtonElement>("popup-create");
   create.hidden = popupLogic.phase !== "idle" && popupLogic.phase !== "error";
-  create.textContent = popupLogic.phase === "error" ? "Повторить" : "Создать карточку";
+  setLabel(create, popupLogic.phase === "error" ? "Повторить создание" : "Создать карточку");
   $("popup-card").hidden = popupCard === null;
   if (popupCard) {
     $("popup-front").textContent = popupCard.front;
@@ -465,7 +480,7 @@ async function loadCard(word: string, sentence: string, token: number): Promise<
   if (!settled.applied) return;
   popupLogic = settled.state;
   popupCard = card;
-  $("popup-error").textContent = failure;
+  $("popup-card-error").textContent = failure;
   renderCard();
 }
 
@@ -491,12 +506,38 @@ function openCard(word: string, sentence: string, anchor: () => DOMRect, start: 
   popupCard = null;
   popupWord = word;
   popupSentence = sentence;
-  $("popup-error").textContent = "";
+  for (const id of ["popup-error", "popup-card-error", "popup-translate-error"]) $(id).textContent = "";
   $("popup-word").textContent = word;
+  $("popup-word-ru").textContent = "";
+  $("popup-sentence-ru").textContent = "";
   $("popup-sentence").textContent = sentence;
   $("popup-say-word").hidden = !speakable(word);
   $("popup-say-sentence").hidden = !speakable(sentence);
   popup.hidden = false;
+  renderCard();
+}
+
+/** The "translate" button: asks the backend for the Russian translation of the word and the sentence. */
+async function translateText(): Promise<void> {
+  const requested = requestTranslation(popupLogic);
+  if (!requested.start) return;
+  popupLogic = requested.state;
+  const epoch = popupLogic.epoch;
+  $("popup-translate-error").textContent = "";
+  renderCard();
+  let result: Translation | null = null;
+  let failure = "";
+  try {
+    result = await invoke<Translation>("translate", { word: popupWord, sentence: popupSentence });
+  } catch (error) {
+    failure = String(error);
+  }
+  const settled = settleTranslation(popupLogic, epoch, result !== null);
+  if (!settled.applied) return;
+  popupLogic = settled.state;
+  $("popup-word-ru").textContent = result?.word ?? "";
+  $("popup-sentence-ru").textContent = result?.sentence ?? "";
+  $("popup-translate-error").textContent = failure;
   renderCard();
 }
 
@@ -505,7 +546,7 @@ function createCard(): void {
   const requested = request(popupLogic);
   if (!requested.start) return;
   popupLogic = requested.state;
-  $("popup-error").textContent = "";
+  $("popup-card-error").textContent = "";
   renderCard();
   void loadCard(popupWord, popupSentence, popupLogic.token);
 }
@@ -535,7 +576,7 @@ async function saveCard(): Promise<void> {
   if (!ended.applied) return;
   popupLogic = ended.state;
   popupSaved = result && result.added > 0 ? "Карточка добавлена" : "Карточка обновлена";
-  $("popup-error").textContent = failure;
+  $("popup-card-error").textContent = failure;
   renderCard();
 }
 
@@ -546,6 +587,7 @@ function sayInPopup(phrase: string): void {
 $("popup-say-word").onclick = () => sayInPopup($("popup-word").textContent ?? "");
 $("popup-say-sentence").onclick = () => sayInPopup($("popup-sentence").textContent ?? "");
 $("popup-create").onclick = createCard;
+$("popup-translate").onclick = () => void translateText();
 $("popup-save").onclick = () => void saveCard();
 $("popup-close").onclick = closeCard;
 // Capture phase: a click outside closes the popup first, then the reader may reopen it for the tapped word.

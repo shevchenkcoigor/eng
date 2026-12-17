@@ -32,10 +32,15 @@ li span { margin-right: auto; }
 #reader-body .word.active { background: rgba(120, 160, 255, 0.55); }
 #card-popup { position: fixed; z-index: 10; box-sizing: border-box; width: min(360px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow-y: auto; padding: 12px; background: Canvas; color: CanvasText; border: 1px solid rgba(128, 128, 128, 0.6); border-radius: 8px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); }
 .popup-head { display: flex; gap: 8px; align-items: center; }
-.popup-head b { font-size: 20px; margin-right: auto; overflow-wrap: anywhere; }
+.popup-title { margin-right: auto; overflow-wrap: anywhere; }
+.popup-head b { font-size: 20px; }
+.popup-ru { display: block; opacity: 0.85; }
+.popup-ru:empty { display: none; }
+.popup-sentence .popup-ru { margin-top: 4px; }
 .popup-sentence { opacity: 0.8; margin: 8px 0; }
 #card-popup button { padding: 2px 8px; }
 #popup-status { opacity: 0.6; font-style: italic; margin: 4px 0; }
 #popup-front { font-size: 18px; font-weight: 600; margin: 4px 0; }
 #popup-back { margin: 4px 0 8px; }
-#popup-error { color: #d33; margin: 4px 0 0; }
+.popup-error { color: #d33; margin: 4px 0 0; }
+.paid { color: #c80; font-weight: 700; }

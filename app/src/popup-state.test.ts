@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { beginSave, CLOSED, close, endSave, isSaving, open, popupKey, request, settle } from "./popup-state";
+import { beginSave, CLOSED, close, endSave, isSaving, open, popupKey, request, requestTranslation, settle, settleTranslation } from "./popup-state";
 
 const a = popupKey("cat", "A cat sat.");
 const b = popupKey("sat", "A cat sat.");
@@ -87,5 +87,50 @@ describe("popup state", () => {
 
   it("does not save before the card is ready", () => {
     expect(beginSave(idle()).start).toBe(false);
+  });
+
+  describe("translation", () => {
+    const translating = () => requestTranslation(idle()).state;
+
+    it("starts from idle and from error only", () => {
+      expect(requestTranslation(idle()).start).toBe(true);
+      const failed = settleTranslation(translating(), translating().epoch, false).state;
+      expect(failed.translation).toBe("error");
+      expect(requestTranslation(failed).start).toBe(true);
+    });
+
+    it("does not start while loading, once shown, or when closed", () => {
+      expect(requestTranslation(translating()).start).toBe(false);
+      const done = settleTranslation(translating(), translating().epoch, true).state;
+      expect(done.translation).toBe("ready");
+      expect(requestTranslation(done).start).toBe(false);
+      expect(requestTranslation(CLOSED).start).toBe(false);
+    });
+
+    it("is independent of the card request", () => {
+      const both = request(translating()).state;
+      expect(both.phase).toBe("loading");
+      expect(both.translation).toBe("loading");
+      expect(settleTranslation(both, both.epoch, true).applied).toBe(true);
+      expect(settle(both, both.token, true).applied).toBe(true);
+    });
+
+    it("keeps a translation across a card request and a repeat tap", () => {
+      const done = settleTranslation(translating(), translating().epoch, true).state;
+      expect(request(done).state.translation).toBe("ready");
+      expect(open(done, a).state).toBe(done);
+    });
+
+    it("resets on a new word and drops the stale reply", () => {
+      const first = translating();
+      const second = open(first, b).state;
+      expect(second.translation).toBe("idle");
+      expect(settleTranslation(second, first.epoch, true).applied).toBe(false);
+    });
+
+    it("drops a reply that arrives after closing", () => {
+      const first = translating();
+      expect(settleTranslation(close(first), first.epoch, true).applied).toBe(false);
+    });
   });
 });
