@@ -150,6 +150,27 @@ impl Db {
         Ok(result)
     }
 
+    /// Saves one card through `import`, so it behaves like the lines of the import box.
+    /// `;`, line breaks and a leading `#` would break the line format and are replaced.
+    pub fn save_card(&mut self, front: &str, back: &str, context: &str) -> Result<Imported> {
+        let clean = |text: &str| {
+            let text: String = text
+                .chars()
+                .map(|c| {
+                    if matches!(c, ';' | '\n' | '\r') {
+                        ','
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            text.trim().trim_start_matches('#').trim().to_owned()
+        };
+        let (front, back) = (clean(front), clean(back));
+        anyhow::ensure!(!front.is_empty() && !back.is_empty(), "the card is empty");
+        self.import(&format!("{front};{back};{}", clean(context)))
+    }
+
     pub fn items(&self) -> Result<Vec<Item>> {
         let mut stmt = self
             .0
@@ -715,6 +736,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    #[test]
+    fn save_card_escapes_the_import_format_and_updates_by_front() {
+        let file = TempDb::new();
+        let mut db = Db::open(&file.0).unwrap();
+        let r = db
+            .save_card("bank - берег", "side; of\na river", "On the bank.")
+            .unwrap();
+        assert_eq!((r.added, r.updated), (1, 0));
+        let r = db.save_card("bank - берег", "new", "On the bank.").unwrap();
+        assert_eq!((r.added, r.updated), (0, 1));
+        let item = db.items().unwrap().pop().unwrap();
+        assert_eq!(item.back, "new");
+        assert!(db.save_card(" ", "x", "").is_err());
+        db.save_card("w", "side; of\na river", "").unwrap();
+        assert_eq!(db.items().unwrap().last().unwrap().back, "side, of,a river");
     }
 
     const DAY_MS: i64 = 24 * 60 * 60 * 1000;
