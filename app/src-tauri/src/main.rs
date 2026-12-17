@@ -132,7 +132,8 @@ fn reanalyse(handle: AppHandle, app: State<'_, App>) -> Result<(), String> {
 }
 
 /// A card for a word of a reading, built by the text model from its sentence.
-/// `level` is the learner's CEFR level, for example `B1`. Makes a network call.
+/// `level` is the learner's CEFR level, for example `B1`. Makes a network call unless the same
+/// word, sentence and level are in the cache.
 #[tauri::command]
 async fn explain_word(
     app: State<'_, App>,
@@ -140,10 +141,12 @@ async fn explain_word(
     sentence: String,
     level: String,
 ) -> Result<WordCard, String> {
-    let key = gemini::api_key(&app.dirs).map_err(message)?;
-    gemini::explain_word(&key, &word, &sentence, &level)
-        .await
-        .map_err(message)
+    gemini::explain_word_cached(&app.db, &word, &sentence, &level, || async {
+        let key = gemini::api_key(&app.dirs)?;
+        gemini::explain_word(&key, &word, &sentence, &level).await
+    })
+    .await
+    .map_err(message)
 }
 
 /// A Russian translation of a word in its sentence and of the whole sentence.
