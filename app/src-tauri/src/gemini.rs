@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -12,6 +13,9 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
+use crate::db::Db;
+use crate::db::cache::{self, Entry};
+use crate::lock;
 use crate::recording::{Clip, Recorder};
 
 const LIVE_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -446,10 +450,6 @@ pub async fn suggest(key: &str, transcript: &str, known: &[&str]) -> Result<Vec<
 }
 
 /// Version of the word-card prompt; bump it on any wording change so cached answers are not reused.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the word-card cache, issue #20")
-)]
 pub const PROMPT_VERSION: u32 = 1;
 
 /// A card for one word of a reading, built from the sentence it appears in.
@@ -463,17 +463,56 @@ pub struct WordCard {
     pub context: String,
 }
 
-/// The key a cache of word cards uses: a hash of the inputs and the prompt version.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the word-card cache, issue #20")
-)]
-pub fn word_card_key(word: &str, sentence: &str, level: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(format!(
-        "word-card|v{PROMPT_VERSION}|{word}\0{sentence}\0{level}"
-    ));
-    hash.iter().map(|b| format!("{b:02x}")).collect()
+/// A card for `word` in `sentence` from the cache, or from `fetch` when it is not there.
+///
+/// The key hashes the lower-cased word, the sentence and the level under the prompt version.
+/// The database lock is held only for single table calls, never during `fetch`. A cache
+/// failure is logged and only costs a new request; an error or an empty card is not stored.
+///
+/// The key holds only `PROMPT_VERSION`: there is no text-model constant in it, so changing
+/// the model needs a manual version bump.
+pub async fn explain_word_cached<F, Fut>(
+    db: &Mutex<Db>,
+    word: &str,
+    sentence: &str,
+    level: &str,
+    fetch: F,
+) -> Result<WordCard>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<WordCard>>,
+{
+    let (word, sentence) = check_word_input(word, sentence, level)?;
+    let version = format!("explain_word:v{PROMPT_VERSION}");
+    let key = cache::key(&version, &[&word.to_lowercase(), sentence, level]);
+    let hit = lock(db).cache_get(&key);
+    match hit {
+        Ok(Some(Entry::Text(json))) => match serde_json::from_str::<WordCard>(&json) {
+            Ok(card) if !is_empty_card(&card) => return Ok(card),
+            // A stale or damaged row: forget it and ask again.
+            _ => {
+                if let Err(e) = lock(db).cache_remove(&key) {
+                    eprintln!("cache: could not drop a stale card: {e:#}");
+                }
+            }
+        },
+        Ok(_) => {}
+        Err(e) => eprintln!("cache: lookup failed, asking the model: {e:#}"),
+    }
+    let card = fetch().await?;
+    if !is_empty_card(&card) {
+        let stored = serde_json::to_string(&card)
+            .map_err(anyhow::Error::from)
+            .and_then(|json| lock(db).cache_put(&key, &Entry::Text(json)));
+        if let Err(e) = stored {
+            eprintln!("cache: could not store the card: {e:#}");
+        }
+    }
+    Ok(card)
+}
+
+fn is_empty_card(card: &WordCard) -> bool {
+    card.front.trim().is_empty() || card.back.trim().is_empty()
 }
 
 /// The instruction for one word; the word and sentence are data, not instructions.
@@ -831,17 +870,184 @@ mod tests {
         assert!(super::check_pair("tree", "I sat on the bank.").is_err());
     }
 
-    #[test]
-    fn word_card_key_depends_on_every_input() {
-        let base = super::word_card_key("a", "b", "B1");
-        assert_eq!(base, super::word_card_key("a", "b", "B1"));
-        assert_ne!(base, super::word_card_key("x", "b", "B1"));
-        assert_ne!(base, super::word_card_key("a", "x", "B1"));
-        assert_ne!(base, super::word_card_key("a", "b", "C1"));
-        assert_ne!(
-            super::word_card_key("ab", "c", "B1"),
-            super::word_card_key("a", "bc", "B1")
+    /// A database file in the temp directory, removed on drop.
+    struct TempDb(std::path::PathBuf, std::sync::Mutex<crate::db::Db>);
+
+    fn temp_db() -> TempDb {
+        let path = std::env::temp_dir().join(format!("eng-cards-test-{}.db", uuid::Uuid::new_v4()));
+        let db = crate::db::Db::open(&path).unwrap();
+        TempDb(path, std::sync::Mutex::new(db))
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn card(front: &str, back: &str) -> super::WordCard {
+        super::WordCard {
+            front: front.to_owned(),
+            back: back.to_owned(),
+            context: "I sat on the bank.".to_owned(),
+        }
+    }
+
+    /// Asks through the cache with a fake model that counts its calls.
+    async fn ask(
+        db: &TempDb,
+        calls: &std::cell::Cell<u32>,
+        word: &str,
+        sentence: &str,
+        level: &str,
+        reply: anyhow::Result<super::WordCard>,
+    ) -> anyhow::Result<super::WordCard> {
+        super::explain_word_cached(&db.1, word, sentence, level, || async {
+            calls.set(calls.get() + 1);
+            reply
+        })
+        .await
+    }
+
+    const S: &str = "I sat on the bank.";
+
+    #[tokio::test]
+    async fn identical_requests_make_one_model_call() {
+        let db = temp_db();
+        let calls = std::cell::Cell::new(0);
+        let first = ask(
+            &db,
+            &calls,
+            "bank",
+            S,
+            "B1",
+            Ok(card("bank - берег", "a shore")),
+        )
+        .await;
+        let second = ask(
+            &db,
+            &calls,
+            " Bank ",
+            S,
+            "B1",
+            Err(anyhow::anyhow!("no call")),
+        )
+        .await;
+        assert_eq!(first.unwrap(), second.unwrap());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn another_level_or_sentence_is_a_miss() {
+        let db = temp_db();
+        let calls = std::cell::Cell::new(0);
+        let ok = || Ok(card("bank - берег", "a shore"));
+        ask(&db, &calls, "bank", S, "B1", ok()).await.unwrap();
+        ask(&db, &calls, "bank", S, "C1", ok()).await.unwrap();
+        ask(&db, &calls, "bank", "The bank was closed.", "B1", ok())
+            .await
+            .unwrap();
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn errors_and_empty_cards_are_not_cached() {
+        let db = temp_db();
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            ask(&db, &calls, "bank", S, "B1", Err(anyhow::anyhow!("down")))
+                .await
+                .is_err()
         );
+        ask(&db, &calls, "bank", S, "B1", Ok(card(" ", "x")))
+            .await
+            .unwrap();
+        ask(
+            &db,
+            &calls,
+            "bank",
+            S,
+            "B1",
+            Ok(card("bank - берег", "a shore")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn broken_cache_table_still_returns_the_card() {
+        let db = temp_db();
+        crate::lock(&db.1).drop_cache_table_for_test();
+        let calls = std::cell::Cell::new(0);
+        for _ in 0..2 {
+            let got = ask(
+                &db,
+                &calls,
+                "bank",
+                S,
+                "B1",
+                Ok(card("bank - берег", "a shore")),
+            )
+            .await;
+            assert_eq!(got.unwrap().front, "bank - берег");
+        }
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn damaged_or_empty_rows_are_replaced() {
+        let empty = serde_json::to_string(&card("", "")).unwrap();
+        for bad in ["not json".to_owned(), empty] {
+            let db = temp_db();
+            let key = super::cache::key(
+                &format!("explain_word:v{}", super::PROMPT_VERSION),
+                &["bank", S, "B1"],
+            );
+            crate::lock(&db.1)
+                .cache_put(&key, &super::Entry::Text(bad))
+                .unwrap();
+            let calls = std::cell::Cell::new(0);
+            ask(
+                &db,
+                &calls,
+                "bank",
+                S,
+                "B1",
+                Ok(card("bank - берег", "a shore")),
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls.get(), 1);
+            let again = ask(
+                &db,
+                &calls,
+                "bank",
+                S,
+                "B1",
+                Err(anyhow::anyhow!("no call")),
+            )
+            .await;
+            assert_eq!(again.unwrap().front, "bank - берег");
+            assert_eq!(calls.get(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_input_makes_no_call() {
+        let db = temp_db();
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            ask(&db, &calls, "tree", S, "B1", Ok(card("a", "b")))
+                .await
+                .is_err()
+        );
+        assert!(
+            ask(&db, &calls, "bank", S, "Z9", Ok(card("a", "b")))
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.get(), 0);
     }
 
     #[test]
