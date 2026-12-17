@@ -16,7 +16,7 @@ use tauri::{AppHandle, Manager, State, ipc::Channel, ipc::Response};
 use tokio::sync::oneshot;
 
 use analysis::SuggestionsState;
-use db::{Db, Imported, Item, Queue, TextFull, TextSummary};
+use db::{Db, Imported, Item, OpenError, Queue, TextFull, TextSummary};
 use gemini::{Profile, Translation, WordCard};
 use talk::TalkEvent;
 use tts::Tts;
@@ -201,6 +201,33 @@ fn stop_talk(app: State<'_, App>) {
     }
 }
 
+/// Tells the user why the database could not be opened, then exits. The database is untouched.
+fn startup_failed(error: &anyhow::Error) -> ! {
+    eprintln!("cannot open cards.db: {error:#}");
+    let text = match error.downcast_ref::<OpenError>() {
+        Some(OpenError::NewerSchema { found, supported }) => format!(
+            "База данных cards.db создана более новой версией приложения (версия схемы {found}, \
+             эта версия поддерживает {supported}). Обновите приложение. Данные не изменены."
+        ),
+        None => {
+            format!("Не удалось открыть базу данных cards.db. Данные не изменены.\n\n{error:#}")
+        }
+    };
+    // A native macOS dialog through osascript; the text goes in as an argument, not into the script.
+    let _ = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display dialog (item 1 of argv) with title \"Eng Cards\" buttons {\"OK\"} default button \"OK\" with icon stop",
+            "-e",
+            "end run",
+            &text,
+        ])
+        .status();
+    std::process::exit(1)
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -208,7 +235,10 @@ fn main() {
             let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
             let data = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data)?;
-            let mut db = Db::open(&data.join("cards.db"))?;
+            let mut db = match Db::open(&data.join("cards.db")) {
+                Ok(db) => db,
+                Err(e) => startup_failed(&e),
+            };
             if db.items()?.is_empty()
                 && let Ok(seed) = std::fs::read_to_string(root.join("anki_words.txt"))
             {
