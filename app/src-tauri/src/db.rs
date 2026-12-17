@@ -9,6 +9,8 @@ use rs_fsrs::{Card, FSRS, Rating, State};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 
+pub mod cache;
+
 /// Cards still in (re)learning are shown this early when nothing else is due, as Anki does.
 const LEARN_AHEAD: TimeDelta = TimeDelta::minutes(20);
 
@@ -535,6 +537,16 @@ const MIGRATIONS: &[&str] = &[
      );",
     // 4: the recording of a line, `<session>/<message id>.wav` relative to the recordings directory.
     "ALTER TABLE messages ADD COLUMN audio TEXT;",
+    // 5: the local cache of reproducible results (see `cache`). Not synced; `value` is the text
+    // or, for `kind = 'file'`, the path of a file on disk.
+    "CREATE TABLE cache (
+       key TEXT PRIMARY KEY,
+       kind TEXT NOT NULL CHECK (kind IN ('text', 'file')),
+       value TEXT NOT NULL,
+       size INTEGER NOT NULL,
+       last_used_at INTEGER NOT NULL
+     );
+     CREATE INDEX cache_last_used ON cache(last_used_at);",
 ];
 
 /// Tables whose row counts must not shrink during a migration (the log is append-only).
