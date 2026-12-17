@@ -97,7 +97,7 @@ fn speak(
     speed: f32,
 ) -> Result<Response, String> {
     lock(&app.tts)
-        .speak(&phrase, &voice, speed)
+        .speak(&app.db, &phrase, &voice, speed)
         .map(Response::new)
         .map_err(message)
 }
