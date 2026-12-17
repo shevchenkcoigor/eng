@@ -140,10 +140,10 @@ async fn explain_word(
     sentence: String,
     level: String,
 ) -> Result<WordCard, String> {
-    let key = gemini::api_key(&app.dirs).map_err(text)?;
+    let key = gemini::api_key(&app.dirs).map_err(message)?;
     gemini::explain_word(&key, &word, &sentence, &level)
         .await
-        .map_err(text)
+        .map_err(message)
 }
 
 /// Saves a card from `explain_word` like an import line; an existing front is updated.
@@ -151,7 +151,7 @@ async fn explain_word(
 fn save_word_card(app: State<'_, App>, card: WordCard) -> Result<Imported, String> {
     lock(&app.db)
         .save_card(&card.front, &card.back, &card.context)
-        .map_err(text)
+        .map_err(message)
 }
 
 #[tauri::command]
