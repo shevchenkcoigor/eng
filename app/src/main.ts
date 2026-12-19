@@ -2,6 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import "./style.css";
 import { placePopup, wordsInRange } from "./popup";
 import { beginSave, CLOSED, close, endSave, isSaving, open as openPopup, request, requestTranslation, settleTranslation, type PopupState, popupKey, settle } from "./popup-state";
+import { formatDuration } from "./duration";
 import { sentenceAround, WORD } from "./sentence";
 import { closeYoutube, initYoutube } from "./youtube";
 
@@ -163,8 +164,36 @@ async function toggleClip(name: string, button: HTMLButtonElement): Promise<void
   }
 }
 
+let talkTimer: number | undefined;
+let talkSince = 0;
+
+function showTalkTime(): void {
+  $("talk-timer").textContent = formatDuration((performance.now() - talkSince) / 1000);
+}
+
+function stopTalkTimer(): void {
+  window.clearInterval(talkTimer);
+  talkTimer = undefined;
+}
+
+function startTalkTimer(): void {
+  stopTalkTimer();
+  talkSince = performance.now();
+  showTalkTime();
+  $("talk-timer").hidden = false;
+  talkTimer = window.setInterval(showTalkTime, 1000);
+}
+
 function setTalking(value: boolean): void {
   talking = value;
+  // The final time stays visible after the talk; the next talk restarts it.
+  if (value) {
+    startTalkTimer();
+  } else {
+    // One last refresh, so the text shows the exact final time and not the last tick.
+    if (talkTimer !== undefined) showTalkTime();
+    stopTalkTimer();
+  }
   $("talk-toggle").textContent = value ? "⏹ Остановить" : "🎙 Начать разговор";
   $<HTMLButtonElement>("suggest").disabled = value;
   $("interview").hidden = value;
@@ -227,6 +256,8 @@ record.checked = localStorage.getItem(record.id) !== "false";
 record.onchange = () => localStorage.setItem(record.id, String(record.checked));
 
 async function toggleTalk(interview: boolean): Promise<void> {
+  // True from the start request until it returns; a failure then means the talk never began.
+  let starting = false;
   try {
     if (talking) {
       await invoke("stop_talk");
@@ -244,9 +275,11 @@ async function toggleTalk(interview: boolean): Promise<void> {
     setTalking(true);
     $("talk-status").textContent = "Идёт разговор. ИИ поздоровается первым.";
     const profile = { level: level.value, about: about.value, correction: correction.value, cards: useCards.checked, record: record.checked, interview };
+    starting = true;
     await invoke("start_talk", { profile, events });
   } catch (error) {
     setTalking(false);
+    if (starting) $("talk-timer").hidden = true;
     fail(error);
   }
 }
