@@ -70,3 +70,5 @@ body:has(#youtube:not([hidden])) { max-width: none; }
   #yt-layout { grid-template-columns: 1fr; }
   #yt-captions { min-height: 160px; }
 }
+
+#talk-timer { font-variant-numeric: tabular-nums; color: #888; margin: 0.25rem 0; }
