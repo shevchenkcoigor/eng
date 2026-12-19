@@ -10,7 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [{ "title": "Eng Cards", "width": 760, "height": 640 }],
+    "windows": [{ "title": "Eng Cards", "width": 760, "height": 640, "create": false }],
     "security": { "csp": null }
   },
   "bundle": { "active": true, "macOS": { "signingIdentity": "-", "entitlements": "Entitlements.plist" }, "targets": ["app"], "icon": ["icons/icon.png", "icons/icon.icns"] }

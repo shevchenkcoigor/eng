@@ -31,6 +31,8 @@ Tauri embeds `app/dist/` at compile time: in a fresh worktree run `npm ci && npm
 - `talk.rs`, `audio.rs`: one conversation: microphone and speaker with `cpal`, resampling, events to the UI over a Tauri `Channel`.
 - `src/main.ts`: the whole UI. It renders state and calls commands with `invoke`; settings live in `localStorage`.
 
+YouTube proof of concept (#28, #94): the main window is built in code in `main.rs` (`"create": false` in `tauri.conf.json`) with `initialization_script_for_all_frames`, so `src-tauri/src/yt_captions.js` also runs inside the `youtube.com` player iframe, reads the caption the player shows and posts it to our page with `postMessage` (no Tauri IPC for the frame). `src/youtube.ts` shows the player and a caption log (`captionLog.ts`) bound to the timeline. The script is plain JavaScript because an injected script has no TypeScript build. The caption selector depends on YouTube's markup. The release bundle (`tauri://localhost`) gets YouTube error 153; only an `http(s)` origin such as `tauri dev` plays the video.
+
 `.env` and `models/` are looked up in the app data directory first (`~/Library/Application Support/local.eng.cards/`, next to `cards.db`), so a build from a worktree needs no copies. The project root (baked in at build time via `CARGO_MANIFEST_DIR`) is only a development fallback for them and the place of the seed `anki_words.txt`. `assets.rs` holds the lookup order.
 
 ## Subagents
