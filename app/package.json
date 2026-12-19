@@ -7,7 +7,6 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "fix": "cd src-tauri && cargo clippy --fix --all-targets --allow-dirty --allow-staged && cargo fmt",
-    "fetch-ytdlp": "node scripts/fetch-ytdlp.ts",
     "tauri": "tauri",
     "test": "vitest run"
   },

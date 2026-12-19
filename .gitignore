@@ -2,6 +2,3 @@
 .DS_Store
 # downloaded speech models
 models/
-
-# yt-dlp sidecar, fetched by `npm run fetch-ytdlp`
-app/src-tauri/binaries/

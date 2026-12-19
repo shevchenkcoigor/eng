@@ -1,6 +1,5 @@
 :root { color-scheme: light dark; font: 16px/1.5 -apple-system, sans-serif; }
 body { margin: 0 auto; max-width: 640px; padding: 16px; }
-body:has(#youtube:not([hidden])) { max-width: none; }
 header, nav, #ratings { display: flex; gap: 8px; flex-wrap: wrap; }
 nav { margin-right: auto; }
 button, select, textarea { font: inherit; }
@@ -47,20 +46,27 @@ li span { margin-right: auto; }
 .paid { color: #c80; font-weight: 700; }
 .seen { opacity: 0.6; }
 #yt-url { width: 60%; }
-#yt-player { margin: 8px 0; }
 #yt-player iframe { display: block; width: 100%; aspect-ratio: 16 / 9; border: 0; }
-#yt-state, #yt-subs { opacity: 0.7; margin: 4px 0; }
-#yt-cue { min-height: 1.5em; font-size: 18px; font-weight: 600; }
-#yt-stage { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 12px; margin: 8px 0; align-items: stretch; }
-#yt-player-box { min-width: 0; }
-#yt-player-box #yt-player { margin: 0; }
-#yt-transcript-box { position: relative; min-height: 0; }
-#yt-transcript { position: absolute; inset: 0; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+#yt-state { opacity: 0.7; margin: 4px 0; }
+#yt-paused-cue { min-height: 1.5em; font-size: 18px; font-weight: 600; opacity: 0.7; }
+
+body:has(#youtube:not([hidden])) { max-width: none; }
+#yt-layout { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 16px; align-items: stretch; }
+#yt-player { margin: 8px 0; min-width: 0; }
+#yt-captions { position: relative; margin: 8px 0; min-width: 0; }
+/* Absolute inner box: the caption column takes the player's height and scrolls instead of growing the row. */
+#yt-captions-inner { position: absolute; inset: 0; display: flex; flex-direction: column; }
+#yt-captions-inner h3 { margin: 0 0 8px; }
+#yt-log { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; margin: 0; padding: 0; }
+#yt-log .line { display: grid; grid-template-columns: 3.2em 1fr; column-gap: 6px; padding: 4px 6px; border-radius: 4px; }
+#yt-log .line.current { background: rgba(128, 128, 128, 0.2); }
+#yt-log .time { text-align: right; opacity: 0.6; font-variant-numeric: tabular-nums; font-size: 14px; line-height: 1.4; }
+#yt-log .text { min-width: 0; overflow-wrap: anywhere; font-size: 16px; line-height: 1.4; }
+#yt-log .w { cursor: pointer; border-radius: 3px; }
+#yt-log .w.now { background: rgba(255, 200, 0, 0.45); }
+#yt-log-count { margin: 4px 0; opacity: 0.7; font-size: 13px; }
+#yt-log-actions { display: flex; gap: 8px; }
 @media (max-width: 600px) {
-  #yt-stage { grid-template-columns: minmax(0, 1fr); }
-  #yt-transcript-box { height: 240px; }
+  #yt-layout { grid-template-columns: 1fr; }
+  #yt-captions { min-height: 160px; }
 }
-#yt-transcript li { padding: 2px 6px; cursor: pointer; border-radius: 4px; }
-#yt-transcript li.current { background: rgba(128, 128, 128, 0.3); font-weight: 600; }
-#yt-page-cue, #yt-paused-cue { min-height: 1.5em; font-size: 18px; font-weight: 600; }
-#yt-paused-cue { opacity: 0.7; }

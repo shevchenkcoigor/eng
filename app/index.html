@@ -122,18 +122,23 @@
       <section id="youtube" hidden>
         <input id="yt-url" type="text" placeholder="Ссылка на видео YouTube" />
         <button id="yt-load">Загрузить</button>
-        <div id="yt-stage">
-          <div id="yt-player-box"><div id="yt-player"></div></div>
-          <div id="yt-transcript-box"><ul id="yt-transcript"></ul></div>
+        <div id="yt-layout">
+          <div id="yt-player"></div>
+          <div id="yt-captions">
+            <div id="yt-captions-inner">
+              <h3>Текст из плеера</h3>
+              <div id="yt-log"></div>
+              <p id="yt-log-count"></p>
+              <div id="yt-log-actions">
+                <button id="yt-pause">Пауза и показать</button>
+                <button id="yt-copy">Копировать текст</button>
+              </div>
+              <p id="yt-paused-cue"></p>
+            </div>
+          </div>
         </div>
         <p id="yt-state"></p>
         <p id="yt-note"></p>
-        <p id="yt-subs"></p>
-        <p id="yt-cue"></p>
-        <h3>Реплика из плеера</h3>
-        <p id="yt-page-cue"></p>
-        <button id="yt-pause">Пауза и показать</button>
-        <p id="yt-paused-cue"></p>
       </section>
     </main>
     <script type="module" src="/src/main.ts"></script>
