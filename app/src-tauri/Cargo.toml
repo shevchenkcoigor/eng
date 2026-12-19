@@ -10,10 +10,11 @@ tauri-build = { version = "2", features = [] }
 anyhow = "1.0.105"
 base64 = "0.23.1"
 chrono = "0.4.46"
-cpal = "0.18.2"
+coreaudio-rs = { version = "0.14.2", default-features = false, features = ["audio_unit"] }
 futures-util = "0.3.34"
 loqui-g2p = "0.4.0"
 loqui-kokoro = "0.4.0"
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioUnitProperties"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "native-tls"] }
 rs-fsrs = "1.2.1"
 rusqlite = { version = "0.44.0", features = ["bundled"] }

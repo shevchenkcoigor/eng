@@ -64,7 +64,7 @@ npm run tauri -- dev                        # development: Vite + Rust
 npm run tauri -- build --bundles app        # Eng Cards.app in app/src-tauri/target/release/bundle/macos/
 ```
 
-Use headphones for conversations: there is no echo cancellation, so the speakers would interrupt the tutor.
+Headphones are not required: conversations use the macOS voice-processing audio unit, which cancels the tutor's voice in the microphone signal. While a conversation runs, macOS may turn other apps' sound down.
 
 ## Checks
 

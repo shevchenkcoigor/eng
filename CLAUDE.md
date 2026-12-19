@@ -28,7 +28,7 @@ Tauri embeds `app/dist/` at compile time: in a fresh worktree run `npm ci && npm
 - `db.rs`: SQLite. Cards plus an append-only review log; FSRS state (`rs-fsrs`) is replayed from the log. `import` takes `front;back;context` lines, an existing front keeps its history.
 - `tts.rs`: local Kokoro (`loqui-kokoro`), model loaded on first use, WAV results cached on disk by hash of voice, speed and text. Expects `models/kokoro/model.onnx` and `models/kokoro/voices/` in the app data directory, then in the project root.
 - `gemini.rs`: the Live session over WebSocket (system instruction built from the learner `Profile` and the due cards) and `suggest`, which makes new cards from a transcript. The key is `GEMINI_API_KEY` from the environment, then `.env` in the app data directory, then `.env` in the project root.
-- `talk.rs`, `audio.rs`: one conversation: microphone and speaker with `cpal`, resampling, events to the UI over a Tauri `Channel`.
+- `talk.rs`, `audio.rs`: one conversation: microphone and speaker on one macOS `VoiceProcessingIO` audio unit (`coreaudio-rs`), resampling, events to the UI over a Tauri `Channel`.
 - `src/main.ts`: the whole UI. It renders state and calls commands with `invoke`; settings live in `localStorage`.
 
 YouTube proof of concept (#28, #94): the main window is built in code in `main.rs` (`"create": false` in `tauri.conf.json`) with `initialization_script_for_all_frames`, so `src-tauri/src/yt_captions.js` also runs inside the `youtube.com` player iframe, reads the caption the player shows and posts it to our page with `postMessage` (no Tauri IPC for the frame). `src/youtube.ts` shows the player and a caption log (`captionLog.ts`) bound to the timeline. The script is plain JavaScript because an injected script has no TypeScript build. The caption selector depends on YouTube's markup. The release bundle (`tauri://localhost`) gets YouTube error 153; only an `http(s)` origin such as `tauri dev` plays the video.
@@ -46,7 +46,7 @@ YouTube proof of concept (#28, #94): the main window is built in code in `main.r
 - The stack is Rust, TypeScript and Tauri only. Do not add scripts in other languages, and do not describe the project as anything else.
 - Never delete or overwrite the real `cards.db` (the review history is in it); experiment with a copy.
 - `.env` and `models/` are local data and stay out of git. Never print or commit the API key.
-- No echo cancellation: a conversation needs headphones.
+- Echo cancellation comes from `VoiceProcessingIO` in `audio.rs`: a conversation does not need headphones. The `#[ignore]` test there plays sound and uses the microphone; run it only when the user agrees.
 - Rust: edition 2024, the toolchain is pinned in `rust-toolchain.toml` (`rustfmt`, `clippy`); raise the pin on purpose, in its own pull request. The `rust-guidelines` and `google-ts-style` skills apply when writing Rust and TypeScript.
 - A new feature requires a GitHub issue; if none exists, `gh issue create` before starting. Reference it in commits (`refs #N`) and in the pull request (`Closes #N`).
 - Every feature and **every fix** is developed in its own git worktree next to the repository, never in the main checkout: `git fetch origin && git worktree add ../worktrees/<name> -b <type>/<name> origin/main`.
