@@ -45,3 +45,5 @@ li span { margin-right: auto; }
 .popup-error { color: #d33; margin: 4px 0 0; }
 .paid { color: #c80; font-weight: 700; }
 .seen { opacity: 0.6; }
+
+#talk-timer { font-variant-numeric: tabular-nums; color: #888; margin: 0.25rem 0; }
