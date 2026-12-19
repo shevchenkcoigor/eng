@@ -1,5 +1,7 @@
 /** Proof of concept for issue #28: the YouTube IFrame API inside the webview, with the captions of its own page. */
-import { addCaption, formatTime, groupLines, logToText, wordAt, type CaptionLine, type CaptionWord } from "./captionLog";
+import {
+  addCaption, extendsLines, formatTime, groupLines, logToText, wordAt, type CaptionLine, type CaptionWord,
+} from "./captionLog";
 import { parseCaptionMessage } from "./youtube-captions";
 import { videoId } from "./youtube-id";
 
@@ -176,7 +178,7 @@ function createLine(line: CaptionLine): HTMLDivElement {
  */
 function renderLog(): void {
   const list = el("yt-log");
-  const grown = rendered.length <= log.length && rendered.every((word, i) => word.time === log[i]?.time);
+  const grown = extendsLines(rendered, log);
   const scroll = list.scrollTop;
   if (!grown) {
     list.replaceChildren();
