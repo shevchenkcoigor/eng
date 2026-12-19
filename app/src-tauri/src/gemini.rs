@@ -177,7 +177,125 @@ pub enum Output {
     },
 }
 
+/// Hard failures in a row without any progress before the talk ends with the error.
+const MAX_RESUMES: u32 = 6;
+/// Pauses before the reconnect attempts: 1, 2, 4, 8 s, then this cap.
+const RESUME_PAUSE_MAX: Duration = Duration::from_secs(15);
+/// Total waiting without progress after which even "already connected" gives up.
+const MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// Limit for the closing handshake, so a dead socket cannot hold up the stop.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Pause before reconnect attempt number `attempt` (1-based): 1, 2, 4, 8, 15, 15 ... seconds.
+fn resume_pause(attempt: u32) -> Duration {
+    let secs = 1u64 << attempt.saturating_sub(1).min(4);
+    Duration::from_secs(secs).min(RESUME_PAUSE_MAX)
+}
+
+/// The server still holds the old connection; it releases it with time, so waiting helps.
+fn is_busy(reason: &str) -> bool {
+    reason.to_lowercase().contains("already connected")
+}
+
+/// What the reconnects since the last progress have used.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Retry {
+    /// Failures other than "already connected".
+    hard: u32,
+    busy: u32,
+    waited: Duration,
+}
+
+impl Retry {
+    /// Whether one more reconnect is allowed after a failure that is `busy` or not.
+    fn allows(&self, handle: Option<&str>, busy: bool) -> bool {
+        handle.is_some() && self.waited < MAX_WAIT && (busy || self.hard < MAX_RESUMES)
+    }
+
+    /// Records a reconnect and returns how long to wait before it.
+    fn next_pause(&mut self, busy: bool) -> Duration {
+        if busy {
+            self.busy += 1;
+        } else {
+            self.hard += 1;
+        }
+        let pause = resume_pause(self.hard + self.busy);
+        self.waited += pause;
+        pause
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Whether a `serverContent` carries real work: model audio, a transcription or a finished turn.
+/// Usage metadata and empty content do not count, so they cannot hide a flapping connection.
+fn is_progress(content: &Value) -> bool {
+    content["turnComplete"] == true
+        || content["inputTranscription"]["text"].is_string()
+        || content["outputTranscription"]["text"].is_string()
+        || content["modelTurn"]["parts"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|p| p["inlineData"]["data"].is_string()))
+}
+
+/// The first message of a Live session; with `handle` it continues an earlier session.
+fn setup_message(instruction: &str, handle: Option<&str>) -> Value {
+    let resumption = handle.map_or_else(|| json!({}), |h| json!({"handle": h}));
+    json!({"setup": {
+        "model": LIVE_MODEL,
+        "generationConfig": {"responseModalities": ["AUDIO"]},
+        "systemInstruction": {"parts": [{"text": instruction}]},
+        "inputAudioTranscription": {},
+        "outputAudioTranscription": {},
+        "sessionResumption": resumption,
+        // Without it a session is cut off after a few minutes of audio.
+        "contextWindowCompression": {"slidingWindow": {}},
+    }})
+}
+
+/// What a server message says about the connection itself.
+#[derive(Debug, PartialEq, Eq)]
+enum Notice {
+    /// A handle the session can be continued from.
+    Handle(String),
+    /// The server is about to close the connection.
+    GoAway,
+}
+
+fn notice(value: &Value) -> Option<Notice> {
+    if value.get("goAway").is_some() {
+        return Some(Notice::GoAway);
+    }
+    let update = value.get("sessionResumptionUpdate")?;
+    let handle = update["newHandle"].as_str().filter(|h| !h.is_empty())?;
+    (update["resumable"] == true).then(|| Notice::Handle(handle.to_owned()))
+}
+
+/// Why one connection ended.
+enum Ended {
+    Stopped,
+    Lost(anyhow::Error),
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn open(key: &str, setup: &Value) -> Result<Socket> {
+    let mut request = LIVE_URL.into_client_request()?;
+    // A header keeps the key out of URLs, which end up in error messages.
+    request.headers_mut().insert("x-goog-api-key", key.parse()?);
+    let (mut socket, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(request))
+        .await
+        .context("Gemini не отвечает")??;
+    socket.send(Message::text(setup.to_string())).await?;
+    Ok(socket)
+}
+
 /// Talks until `stop` fires. `mic` carries 16 kHz mono chunks; with `record` the finished lines carry their audio.
+/// A dropped connection or `goAway` is continued from the latest resumption handle, with the same mic, buffers and `out`.
 pub async fn live(
     key: &str,
     record: bool,
@@ -186,22 +304,6 @@ pub async fn live(
     mut stop: oneshot::Receiver<()>,
     mut out: impl FnMut(Output),
 ) -> Result<()> {
-    let mut request = LIVE_URL.into_client_request()?;
-    // A header keeps the key out of URLs, which end up in error messages.
-    request.headers_mut().insert("x-goog-api-key", key.parse()?);
-    let (mut socket, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(request))
-        .await
-        .context("Gemini не отвечает")??;
-
-    let setup = json!({"setup": {
-        "model": LIVE_MODEL,
-        "generationConfig": {"responseModalities": ["AUDIO"]},
-        "systemInstruction": {"parts": [{"text": instruction}]},
-        "inputAudioTranscription": {},
-        "outputAudioTranscription": {},
-    }});
-    socket.send(Message::text(setup.to_string())).await?;
-
     let (mut learner, mut tutor) = (String::new(), String::new());
     let mut recorder = record.then(Recorder::default);
     let flush = |learner: &mut String,
@@ -227,75 +329,164 @@ pub async fn live(
             }
         }
     };
-    let mut ready = false;
-    let result = loop {
-        tokio::select! {
-            _ = &mut stop => break Ok(()),
-            Some(chunk) = mic.recv(), if ready => {
-                if let Some(r) = &mut recorder {
-                    r.mic(&chunk);
-                }
-                let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
-                let message = json!({"realtimeInput": {"audio": {
-                    "data": STANDARD.encode(bytes), "mimeType": "audio/pcm;rate=16000"}}});
-                socket.send(Message::text(message.to_string())).await?;
-            }
-            message = socket.next() => {
-                let data = match message {
-                    Some(Ok(Message::Text(text))) => text.as_bytes().to_vec(),
-                    Some(Ok(Message::Binary(data))) => data.to_vec(),
-                    Some(Ok(Message::Close(frame))) => break Err(anyhow::anyhow!(
-                        "Gemini закрыл разговор: {}",
-                        frame.map(|f| f.reason.to_string()).unwrap_or_default()
-                    )),
-                    Some(Ok(_)) => continue,
-                    Some(Err(e)) => break Err(e.into()),
-                    None => break Err(anyhow::anyhow!("соединение с Gemini оборвалось")),
-                };
-                let value: Value = serde_json::from_slice(&data)?;
-                if value.get("setupComplete").is_some() {
-                    ready = true;
-                    let greet = json!({"realtimeInput": {
-                        "text": "Greet me briefly and ask your first question."}});
-                    socket.send(Message::text(greet.to_string())).await?;
-                    continue;
-                }
-                let content = &value["serverContent"];
-                if content["interrupted"] == true {
-                    out(Output::Interrupted);
-                    flush(&mut learner, &mut tutor, &mut recorder, &mut out);
-                }
-                for (field, role, buffer) in [
-                    ("inputTranscription", "learner", &mut learner),
-                    ("outputTranscription", "tutor", &mut tutor),
-                ] {
-                    if let Some(text) = content[field]["text"].as_str() {
-                        if let (Some(r), "learner") = (&mut recorder, role) {
-                            r.learner_text();
-                        }
-                        buffer.push_str(text);
-                        out(Output::Line { role, text: buffer.clone(), done: false, clip: None });
-                    }
-                }
-                for part in content["modelTurn"]["parts"].as_array().into_iter().flatten() {
-                    if let Some(data) = part["inlineData"]["data"].as_str() {
-                        let bytes = STANDARD.decode(data)?;
-                        let speech: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
-                        if let Some(r) = &mut recorder {
-                            r.tutor_audio(&speech);
-                        }
-                        out(Output::Audio(speech));
-                    }
-                }
-                if content["turnComplete"] == true {
-                    flush(&mut learner, &mut tutor, &mut recorder, &mut out);
+    let mut handle: Option<String> = None;
+    let mut retry = Retry::default();
+    let mut pause = None;
+    let result = 'talk: loop {
+        let resumed = handle.is_some();
+        // Mic audio of a gap is dropped, not replayed late; stop is heard at once.
+        if let Some(pause) = pause.take() {
+            let sleep = tokio::time::sleep(pause);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = &mut stop => break 'talk Ok(()),
+                    _ = &mut sleep => break,
+                    Some(_) = mic.recv() => {}
                 }
             }
         }
+        let setup = setup_message(instruction, handle.as_deref());
+        let opening = open(key, &setup);
+        tokio::pin!(opening);
+        let opened = loop {
+            tokio::select! {
+                _ = &mut stop => break 'talk Ok(()),
+                socket = &mut opening => break socket,
+                Some(_) = mic.recv(), if resumed => {}
+            }
+        };
+        let mut socket = match opened {
+            Ok(socket) => socket,
+            Err(e) => {
+                let busy = is_busy(&format!("{e:#}"));
+                if !retry.allows(handle.as_deref(), busy) {
+                    break Err(e);
+                }
+                let wait = retry.next_pause(busy);
+                eprintln!(
+                    "live reconnect failed, attempt {}, waiting {wait:?}: {e:#}",
+                    retry.hard + retry.busy
+                );
+                pause = Some(wait);
+                continue;
+            }
+        };
+        let mut ready = false;
+        let ended = loop {
+            tokio::select! {
+                _ = &mut stop => break Ended::Stopped,
+                Some(chunk) = mic.recv(), if ready => {
+                    let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+                    let message = json!({"realtimeInput": {"audio": {
+                        "data": STANDARD.encode(bytes), "mimeType": "audio/pcm;rate=16000"}}});
+                    if let Err(e) = socket.send(Message::text(message.to_string())).await {
+                        break Ended::Lost(e.into());
+                    }
+                    if let Some(r) = &mut recorder {
+                        r.mic(&chunk);
+                    }
+                }
+                message = socket.next() => {
+                    let data = match message {
+                        Some(Ok(Message::Text(text))) => text.as_bytes().to_vec(),
+                        Some(Ok(Message::Binary(data))) => data.to_vec(),
+                        Some(Ok(Message::Close(frame))) => break Ended::Lost(anyhow::anyhow!(
+                            "Gemini закрыл разговор: {}",
+                            frame.map(|f| f.reason.to_string()).unwrap_or_default()
+                        )),
+                        Some(Ok(_)) => continue,
+                        Some(Err(e)) => break Ended::Lost(e.into()),
+                        None => break Ended::Lost(anyhow::anyhow!("соединение с Gemini оборвалось")),
+                    };
+                    let value: Value = match serde_json::from_slice(&data) {
+                        Ok(value) => value,
+                        Err(e) => break 'talk Err(e.into()),
+                    };
+                    match notice(&value) {
+                        Some(Notice::Handle(new)) => {
+                            handle = Some(new);
+                            continue;
+                        }
+                        // Only worth a reconnect when there is a handle to continue from.
+                        Some(Notice::GoAway) if handle.is_some() => break Ended::Lost(
+                            anyhow::anyhow!("Gemini скоро закроет соединение")),
+                        Some(Notice::GoAway) => continue,
+                        None => {}
+                    }
+                    if value.get("setupComplete").is_some() {
+                        ready = true;
+                        // A resumed session already had its greeting.
+                        if !resumed {
+                            let greet = json!({"realtimeInput": {
+                                "text": "Greet me briefly and ask your first question."}});
+                            if let Err(e) = socket.send(Message::text(greet.to_string())).await {
+                                break Ended::Lost(e.into());
+                            }
+                        }
+                        continue;
+                    }
+                    let content = &value["serverContent"];
+                    if is_progress(content) {
+                        retry.reset();
+                    }
+                    if content["interrupted"] == true {
+                        out(Output::Interrupted);
+                        flush(&mut learner, &mut tutor, &mut recorder, &mut out);
+                    }
+                    for (field, role, buffer) in [
+                        ("inputTranscription", "learner", &mut learner),
+                        ("outputTranscription", "tutor", &mut tutor),
+                    ] {
+                        if let Some(text) = content[field]["text"].as_str() {
+                            if let (Some(r), "learner") = (&mut recorder, role) {
+                                r.learner_text();
+                            }
+                            buffer.push_str(text);
+                            out(Output::Line { role, text: buffer.clone(), done: false, clip: None });
+                        }
+                    }
+                    for part in content["modelTurn"]["parts"].as_array().into_iter().flatten() {
+                        if let Some(data) = part["inlineData"]["data"].as_str() {
+                            let bytes = match STANDARD.decode(data) {
+                                Ok(bytes) => bytes,
+                                Err(e) => break 'talk Err(e.into()),
+                            };
+                            let speech: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+                            if let Some(r) = &mut recorder {
+                                r.tutor_audio(&speech);
+                            }
+                            out(Output::Audio(speech));
+                        }
+                    }
+                    if content["turnComplete"] == true {
+                        flush(&mut learner, &mut tutor, &mut recorder, &mut out);
+                    }
+                }
+            }
+        };
+        // Best effort: the session ends anyway when the connection is dropped.
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close(None)).await;
+        // Drop it for sure before a new connection: the server allows one client per session.
+        drop(socket);
+        match ended {
+            Ended::Stopped => break Ok(()),
+            Ended::Lost(e) if retry.allows(handle.as_deref(), is_busy(&format!("{e:#}"))) => {
+                let busy = is_busy(&format!("{e:#}"));
+                let wait = retry.next_pause(busy);
+                eprintln!(
+                    "live session lost, resume attempt {}, waiting {wait:?}: {e:#}",
+                    retry.hard + retry.busy
+                );
+                // The half-said turn must not merge into the next one.
+                out(Output::Interrupted);
+                flush(&mut learner, &mut tutor, &mut recorder, &mut out);
+                pause = Some(wait);
+            }
+            Ended::Lost(e) => break Err(e),
+        }
     };
     flush(&mut learner, &mut tutor, &mut recorder, &mut out);
-    // Best effort: the session ends anyway when the connection is dropped.
-    let _ = socket.close(None).await;
     result
 }
 
@@ -1465,6 +1656,112 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn setup_enables_resumption_and_compression() {
+        let fresh = setup_message("be kind", None);
+        let setup = &fresh["setup"];
+        assert_eq!(setup["model"], LIVE_MODEL);
+        assert_eq!(setup["systemInstruction"]["parts"][0]["text"], "be kind");
+        assert_eq!(setup["sessionResumption"], json!({}));
+        assert_eq!(
+            setup["contextWindowCompression"],
+            json!({"slidingWindow": {}})
+        );
+        let resumed = setup_message("be kind", Some("h-1"));
+        assert_eq!(
+            resumed["setup"]["sessionResumption"],
+            json!({"handle": "h-1"})
+        );
+    }
+
+    #[test]
+    fn notice_reads_handles_and_go_away() {
+        let update = json!({"sessionResumptionUpdate": {"newHandle": "h-2", "resumable": true}});
+        assert_eq!(notice(&update), Some(Notice::Handle("h-2".into())));
+        let busy = json!({"sessionResumptionUpdate": {"newHandle": "h-3", "resumable": false}});
+        assert_eq!(notice(&busy), None);
+        let empty = json!({"sessionResumptionUpdate": {"newHandle": "", "resumable": true}});
+        assert_eq!(notice(&empty), None);
+        let bare = json!({"sessionResumptionUpdate": {}});
+        assert_eq!(notice(&bare), None);
+        assert_eq!(
+            notice(&json!({"goAway": {"timeLeft": "50s"}})),
+            Some(Notice::GoAway)
+        );
+        assert_eq!(notice(&json!({"serverContent": {}})), None);
+    }
+
+    #[test]
+    fn only_real_content_is_progress() {
+        assert!(is_progress(&json!({"turnComplete": true})));
+        assert!(is_progress(&json!({"inputTranscription": {"text": "hi"}})));
+        assert!(is_progress(&json!({"outputTranscription": {"text": "hi"}})));
+        assert!(is_progress(
+            &json!({"modelTurn": {"parts": [{"inlineData": {"data": "AA=="}}]}})
+        ));
+        assert!(!is_progress(&Value::Null));
+        assert!(!is_progress(&json!({})));
+        assert!(!is_progress(
+            &json!({"modelTurn": {"parts": [{"text": "x"}]}})
+        ));
+        assert!(!is_progress(&json!({"turnComplete": false})));
+    }
+
+    #[test]
+    fn pause_grows_then_stays_at_the_cap() {
+        let secs: Vec<u64> = (1..=7).map(|n| resume_pause(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 15, 15, 15]);
+    }
+
+    #[test]
+    fn busy_reason_is_recognised() {
+        assert!(is_busy(
+            "Gemini закрыл разговор: BidiGenerateContent session is already connected to an existing client"
+        ));
+        assert!(is_busy("Session Already Connected"));
+        assert!(!is_busy("Deadline expired before operation could complete"));
+    }
+
+    #[test]
+    fn resuming_needs_a_handle() {
+        assert!(!Retry::default().allows(None, false));
+        assert!(Retry::default().allows(Some("h"), false));
+    }
+
+    #[test]
+    fn hard_failures_use_up_the_attempts() {
+        let mut retry = Retry::default();
+        for _ in 0..MAX_RESUMES {
+            assert!(retry.allows(Some("h"), false));
+            retry.next_pause(false);
+        }
+        assert!(!retry.allows(Some("h"), false));
+    }
+
+    #[test]
+    fn busy_failures_do_not_use_the_attempts_but_the_total_wait_is_capped() {
+        let mut retry = Retry::default();
+        let mut tries = 0;
+        while retry.allows(Some("h"), true) {
+            retry.next_pause(true);
+            tries += 1;
+            assert!(tries < 100, "must stop");
+        }
+        assert!(tries > MAX_RESUMES);
+        assert!(retry.waited >= MAX_WAIT);
+        // A hard failure still has its own budget only while the wait is not exhausted.
+        assert!(!retry.allows(Some("h"), false));
+    }
+
+    #[test]
+    fn progress_gives_the_budget_back() {
+        let mut retry = Retry::default();
+        retry.next_pause(false);
+        retry.next_pause(true);
+        retry.reset();
+        assert_eq!(retry, Retry::default());
+    }
 
     fn run(reply: &str, known: &[&str]) -> Vec<Suggestion> {
         select(parse(reply).unwrap(), known)
