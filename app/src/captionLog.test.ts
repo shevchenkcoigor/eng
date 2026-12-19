@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addCaption, formatTime, groupLines, logToText, wordAt, type CaptionWord } from "./captionLog";
+import { addCaption, extendsLines, formatTime, groupLines, logToText, wordAt, type CaptionWord } from "./captionLog";
 
 const add = (stream: CaptionWord[], text: string, time: number | null = 0) => addCaption(stream, { text, time });
 const texts = (stream: readonly CaptionWord[]) => stream.map((word) => word.text).join(" ");
@@ -100,6 +100,92 @@ describe("addCaption", () => {
   });
 });
 
+describe("addCaption keeps the words in time order", () => {
+  const sorted = (stream: readonly CaptionWord[]) => {
+    const times = stream.flatMap((word) => (word.time === null ? [] : [word.time]));
+    expect(times).toEqual([...times].sort((a, b) => a - b));
+  };
+  const feed = (...windows: [string, number | null][]) =>
+    windows.reduce<CaptionWord[]>((stream, [text, time]) => {
+      const next = add(stream, text, time);
+      sorted(next);
+      return next;
+    }, []);
+
+  it("does not continue a one-word match that later words already follow", () => {
+    const stream = feed(["Here is the", 40], ["And only a week after", 42], ["the assault on shipping", 54]);
+    expect(texts(stream)).toBe("Here is the And only a week after the assault on shipping");
+  });
+
+  it("does not continue a one-word match even just after the following words", () => {
+    const stream = feed(["Here is the", 40], ["And only a week after", 42], ["the assault", 43]);
+    expect(texts(stream)).toBe("Here is the And only a week after the assault");
+  });
+
+  it("does not continue a longer match that much earlier words already follow", () => {
+    const stream = feed(["you know", 40], ["it was late", 42], ["you know what", 54]);
+    expect(texts(stream)).toBe("you know it was late you know what");
+  });
+
+  it("inserts a window much earlier than its one-word match by its time", () => {
+    const stream = feed(["the end", 50], ["the start", 40]);
+    expect(stream).toEqual([w("the", 40), w("start", 40), w("the", 50), w("end", 50)]);
+  });
+
+  it("keeps a long match on a replay with slightly later times", () => {
+    const stream = feed(["we are going to", 10], ["next week", 12], ["we are going to see", 12.5]);
+    expect(texts(stream)).toBe("we are going to see next week");
+    expect(stream.find((word) => word.text === "see")?.time).toBe(12);
+  });
+
+  it("keeps a two-word match whose second word was first seen late", () => {
+    // A seek forward stamps a line late; after a rewind the same words come at their real, earlier time.
+    const stream = feed(["no wait it", 36.1], ["we have to", 30.5], ["to no no", 31.4], ["to no no wait", 31.6]);
+    expect(texts(stream)).toBe("we have to no no wait it");
+  });
+
+  it("continues a one-word match seen again slightly earlier", () => {
+    const stream = feed(["Hello", 10], ["Hello there", 9]);
+    expect(texts(stream)).toBe("Hello there");
+  });
+
+  it("fills an unseen gap after a replayed match", () => {
+    const stream = feed(["one two", 10], ["six seven", 20], ["one two three", 11]);
+    expect(texts(stream)).toBe("one two three six seven");
+  });
+
+  it("does not move the first matched word before the word ahead of it", () => {
+    const stream = feed(["one", 10], ["two", 12], ["two", 8]);
+    expect(stream).toEqual([w("one", 10), w("two", 10)]);
+  });
+
+  it("does not give a word without a time one later than the word after it", () => {
+    const stream = feed(["of a", null], ["the", 54], ["a the", 58]);
+    expect(stream).toEqual([w("of", null), w("a", 54), w("the", 54)]);
+  });
+
+  it("orders new words across words without a time", () => {
+    feed(["one", 20], ["two three", null], ["three four", 12]);
+    feed(["one", 10], ["two", null], ["three", 30], ["two five", 40]);
+  });
+
+  it("stays ordered for random sequences of windows", () => {
+    let seed = 1;
+    const random = (below: number) => {
+      seed = (seed * 48271) % 2147483647;
+      return seed % below;
+    };
+    const vocabulary = ["a", "the", "of", "ship"];
+    for (let run = 0; run < 500; run++) {
+      const windows = Array.from({ length: 12 }, (): [string, number | null] => [
+        Array.from({ length: 1 + random(5) }, () => vocabulary[random(vocabulary.length)]).join(" "),
+        random(8) === 0 ? null : random(60),
+      ]);
+      feed(...windows);
+    }
+  });
+});
+
 describe("wordAt", () => {
   const stream = [w("a", 1), w("b", 2), w("c", null), w("d", 5)];
 
@@ -140,6 +226,28 @@ describe("groupLines", () => {
     const stream = Array.from({ length: 14 }, (_, i) => w(`w${i}`, i * 0.5));
     const more = [...stream, w("w14", 7.5)];
     expect(groupLines(more)[0]).toEqual(groupLines(stream)[0]);
+  });
+});
+
+describe("extendsLines", () => {
+  const shown = [w("one", 1), w("two", 1)];
+
+  it("is true for words added at the end and for gained punctuation", () => {
+    expect(extendsLines([], shown)).toBe(true);
+    expect(extendsLines(shown, [w("one", 1), w("two.", 1), w("three", 2)])).toBe(true);
+  });
+
+  it("is false for a word inserted at the same time as its neighbours", () => {
+    expect(extendsLines(shown, [w("one", 1), w("new", 1), w("two", 1)])).toBe(false);
+  });
+
+  it("is false when a shown word moves to another line", () => {
+    expect(extendsLines(shown, [w("one.", 1), w("two", 1)])).toBe(false);
+  });
+
+  it("is false for a shorter stream or a changed time", () => {
+    expect(extendsLines(shown, [w("one", 1)])).toBe(false);
+    expect(extendsLines(shown, [w("one", 0), w("two", 1)])).toBe(false);
   });
 });
 
