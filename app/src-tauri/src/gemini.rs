@@ -177,17 +177,57 @@ pub enum Output {
     },
 }
 
-/// Reconnects in a row without any progress before the talk ends with the error.
-const MAX_RESUMES: u32 = 3;
-/// Pause before a reconnect attempt, multiplied by the attempt number.
-const RESUME_PAUSE: Duration = Duration::from_millis(500);
+/// Hard failures in a row without any progress before the talk ends with the error.
+const MAX_RESUMES: u32 = 6;
+/// Pauses before the reconnect attempts: 1, 2, 4, 8 s, then this cap.
+const RESUME_PAUSE_MAX: Duration = Duration::from_secs(15);
+/// Total waiting without progress after which even "already connected" gives up.
+const MAX_WAIT: Duration = Duration::from_secs(60);
 
 /// Limit for the closing handshake, so a dead socket cannot hold up the stop.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Pause before reconnect attempt number `attempt` (1-based).
+/// Pause before reconnect attempt number `attempt` (1-based): 1, 2, 4, 8, 15, 15 ... seconds.
 fn resume_pause(attempt: u32) -> Duration {
-    RESUME_PAUSE * attempt
+    let secs = 1u64 << attempt.saturating_sub(1).min(4);
+    Duration::from_secs(secs).min(RESUME_PAUSE_MAX)
+}
+
+/// The server still holds the old connection; it releases it with time, so waiting helps.
+fn is_busy(reason: &str) -> bool {
+    reason.to_lowercase().contains("already connected")
+}
+
+/// What the reconnects since the last progress have used.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Retry {
+    /// Failures other than "already connected".
+    hard: u32,
+    busy: u32,
+    waited: Duration,
+}
+
+impl Retry {
+    /// Whether one more reconnect is allowed after a failure that is `busy` or not.
+    fn allows(&self, handle: Option<&str>, busy: bool) -> bool {
+        handle.is_some() && self.waited < MAX_WAIT && (busy || self.hard < MAX_RESUMES)
+    }
+
+    /// Records a reconnect and returns how long to wait before it.
+    fn next_pause(&mut self, busy: bool) -> Duration {
+        if busy {
+            self.busy += 1;
+        } else {
+            self.hard += 1;
+        }
+        let pause = resume_pause(self.hard + self.busy);
+        self.waited += pause;
+        pause
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Whether a `serverContent` carries real work: model audio, a transcription or a finished turn.
@@ -232,11 +272,6 @@ fn notice(value: &Value) -> Option<Notice> {
     let update = value.get("sessionResumptionUpdate")?;
     let handle = update["newHandle"].as_str().filter(|h| !h.is_empty())?;
     (update["resumable"] == true).then(|| Notice::Handle(handle.to_owned()))
-}
-
-/// Whether a lost connection may be reopened: there is a handle and the attempts are not used up.
-fn may_resume(handle: Option<&str>, attempts: u32) -> bool {
-    handle.is_some() && attempts < MAX_RESUMES
 }
 
 /// Why one connection ended.
@@ -295,7 +330,7 @@ pub async fn live(
         }
     };
     let mut handle: Option<String> = None;
-    let mut attempts = 0;
+    let mut retry = Retry::default();
     let mut pause = None;
     let result = 'talk: loop {
         let resumed = handle.is_some();
@@ -324,11 +359,16 @@ pub async fn live(
         let mut socket = match opened {
             Ok(socket) => socket,
             Err(e) => {
-                if !may_resume(handle.as_deref(), attempts) {
+                let busy = is_busy(&format!("{e:#}"));
+                if !retry.allows(handle.as_deref(), busy) {
                     break Err(e);
                 }
-                attempts += 1;
-                pause = Some(resume_pause(attempts));
+                let wait = retry.next_pause(busy);
+                eprintln!(
+                    "live reconnect failed, attempt {}, waiting {wait:?}: {e:#}",
+                    retry.hard + retry.busy
+                );
+                pause = Some(wait);
                 continue;
             }
         };
@@ -388,7 +428,7 @@ pub async fn live(
                     }
                     let content = &value["serverContent"];
                     if is_progress(content) {
-                        attempts = 0;
+                        retry.reset();
                     }
                     if content["interrupted"] == true {
                         out(Output::Interrupted);
@@ -427,15 +467,21 @@ pub async fn live(
         };
         // Best effort: the session ends anyway when the connection is dropped.
         let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close(None)).await;
+        // Drop it for sure before a new connection: the server allows one client per session.
+        drop(socket);
         match ended {
             Ended::Stopped => break Ok(()),
-            Ended::Lost(e) if may_resume(handle.as_deref(), attempts) => {
-                eprintln!("live session lost, resuming: {e:#}");
+            Ended::Lost(e) if retry.allows(handle.as_deref(), is_busy(&format!("{e:#}"))) => {
+                let busy = is_busy(&format!("{e:#}"));
+                let wait = retry.next_pause(busy);
+                eprintln!(
+                    "live session lost, resume attempt {}, waiting {wait:?}: {e:#}",
+                    retry.hard + retry.busy
+                );
                 // The half-said turn must not merge into the next one.
                 out(Output::Interrupted);
                 flush(&mut learner, &mut tutor, &mut recorder, &mut out);
-                attempts += 1;
-                pause = Some(resume_pause(attempts));
+                pause = Some(wait);
             }
             Ended::Lost(e) => break Err(e),
         }
@@ -1663,17 +1709,58 @@ mod tests {
     }
 
     #[test]
-    fn pause_grows_with_each_attempt() {
-        assert!(resume_pause(1) > Duration::ZERO);
-        assert!(resume_pause(2) > resume_pause(1));
+    fn pause_grows_then_stays_at_the_cap() {
+        let secs: Vec<u64> = (1..=7).map(|n| resume_pause(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 15, 15, 15]);
     }
 
     #[test]
-    fn resuming_needs_a_handle_and_a_budget() {
-        assert!(!may_resume(None, 0));
-        assert!(may_resume(Some("h"), 0));
-        assert!(may_resume(Some("h"), MAX_RESUMES - 1));
-        assert!(!may_resume(Some("h"), MAX_RESUMES));
+    fn busy_reason_is_recognised() {
+        assert!(is_busy(
+            "Gemini закрыл разговор: BidiGenerateContent session is already connected to an existing client"
+        ));
+        assert!(is_busy("Session Already Connected"));
+        assert!(!is_busy("Deadline expired before operation could complete"));
+    }
+
+    #[test]
+    fn resuming_needs_a_handle() {
+        assert!(!Retry::default().allows(None, false));
+        assert!(Retry::default().allows(Some("h"), false));
+    }
+
+    #[test]
+    fn hard_failures_use_up_the_attempts() {
+        let mut retry = Retry::default();
+        for _ in 0..MAX_RESUMES {
+            assert!(retry.allows(Some("h"), false));
+            retry.next_pause(false);
+        }
+        assert!(!retry.allows(Some("h"), false));
+    }
+
+    #[test]
+    fn busy_failures_do_not_use_the_attempts_but_the_total_wait_is_capped() {
+        let mut retry = Retry::default();
+        let mut tries = 0;
+        while retry.allows(Some("h"), true) {
+            retry.next_pause(true);
+            tries += 1;
+            assert!(tries < 100, "must stop");
+        }
+        assert!(tries > MAX_RESUMES);
+        assert!(retry.waited >= MAX_WAIT);
+        // A hard failure still has its own budget only while the wait is not exhausted.
+        assert!(!retry.allows(Some("h"), false));
+    }
+
+    #[test]
+    fn progress_gives_the_budget_back() {
+        let mut retry = Retry::default();
+        retry.next_pause(false);
+        retry.next_pause(true);
+        retry.reset();
+        assert_eq!(retry, Retry::default());
     }
 
     fn run(reply: &str, known: &[&str]) -> Vec<Suggestion> {
