@@ -177,7 +177,90 @@ pub enum Output {
     },
 }
 
+/// Reconnects in a row without any progress before the talk ends with the error.
+const MAX_RESUMES: u32 = 3;
+/// Pause before a reconnect attempt, multiplied by the attempt number.
+const RESUME_PAUSE: Duration = Duration::from_millis(500);
+
+/// Limit for the closing handshake, so a dead socket cannot hold up the stop.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Pause before reconnect attempt number `attempt` (1-based).
+fn resume_pause(attempt: u32) -> Duration {
+    RESUME_PAUSE * attempt
+}
+
+/// Whether a `serverContent` carries real work: model audio, a transcription or a finished turn.
+/// Usage metadata and empty content do not count, so they cannot hide a flapping connection.
+fn is_progress(content: &Value) -> bool {
+    content["turnComplete"] == true
+        || content["inputTranscription"]["text"].is_string()
+        || content["outputTranscription"]["text"].is_string()
+        || content["modelTurn"]["parts"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|p| p["inlineData"]["data"].is_string()))
+}
+
+/// The first message of a Live session; with `handle` it continues an earlier session.
+fn setup_message(instruction: &str, handle: Option<&str>) -> Value {
+    let resumption = handle.map_or_else(|| json!({}), |h| json!({"handle": h}));
+    json!({"setup": {
+        "model": LIVE_MODEL,
+        "generationConfig": {"responseModalities": ["AUDIO"]},
+        "systemInstruction": {"parts": [{"text": instruction}]},
+        "inputAudioTranscription": {},
+        "outputAudioTranscription": {},
+        "sessionResumption": resumption,
+        // Without it a session is cut off after a few minutes of audio.
+        "contextWindowCompression": {"slidingWindow": {}},
+    }})
+}
+
+/// What a server message says about the connection itself.
+#[derive(Debug, PartialEq, Eq)]
+enum Notice {
+    /// A handle the session can be continued from.
+    Handle(String),
+    /// The server is about to close the connection.
+    GoAway,
+}
+
+fn notice(value: &Value) -> Option<Notice> {
+    if value.get("goAway").is_some() {
+        return Some(Notice::GoAway);
+    }
+    let update = value.get("sessionResumptionUpdate")?;
+    let handle = update["newHandle"].as_str().filter(|h| !h.is_empty())?;
+    (update["resumable"] == true).then(|| Notice::Handle(handle.to_owned()))
+}
+
+/// Whether a lost connection may be reopened: there is a handle and the attempts are not used up.
+fn may_resume(handle: Option<&str>, attempts: u32) -> bool {
+    handle.is_some() && attempts < MAX_RESUMES
+}
+
+/// Why one connection ended.
+enum Ended {
+    Stopped,
+    Lost(anyhow::Error),
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn open(key: &str, setup: &Value) -> Result<Socket> {
+    let mut request = LIVE_URL.into_client_request()?;
+    // A header keeps the key out of URLs, which end up in error messages.
+    request.headers_mut().insert("x-goog-api-key", key.parse()?);
+    let (mut socket, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(request))
+        .await
+        .context("Gemini не отвечает")??;
+    socket.send(Message::text(setup.to_string())).await?;
+    Ok(socket)
+}
+
 /// Talks until `stop` fires. `mic` carries 16 kHz mono chunks; with `record` the finished lines carry their audio.
+/// A dropped connection or `goAway` is continued from the latest resumption handle, with the same mic, buffers and `out`.
 pub async fn live(
     key: &str,
     record: bool,
@@ -186,22 +269,6 @@ pub async fn live(
     mut stop: oneshot::Receiver<()>,
     mut out: impl FnMut(Output),
 ) -> Result<()> {
-    let mut request = LIVE_URL.into_client_request()?;
-    // A header keeps the key out of URLs, which end up in error messages.
-    request.headers_mut().insert("x-goog-api-key", key.parse()?);
-    let (mut socket, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(request))
-        .await
-        .context("Gemini не отвечает")??;
-
-    let setup = json!({"setup": {
-        "model": LIVE_MODEL,
-        "generationConfig": {"responseModalities": ["AUDIO"]},
-        "systemInstruction": {"parts": [{"text": instruction}]},
-        "inputAudioTranscription": {},
-        "outputAudioTranscription": {},
-    }});
-    socket.send(Message::text(setup.to_string())).await?;
-
     let (mut learner, mut tutor) = (String::new(), String::new());
     let mut recorder = record.then(Recorder::default);
     let flush = |learner: &mut String,
@@ -227,75 +294,153 @@ pub async fn live(
             }
         }
     };
-    let mut ready = false;
-    let result = loop {
-        tokio::select! {
-            _ = &mut stop => break Ok(()),
-            Some(chunk) = mic.recv(), if ready => {
-                if let Some(r) = &mut recorder {
-                    r.mic(&chunk);
-                }
-                let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
-                let message = json!({"realtimeInput": {"audio": {
-                    "data": STANDARD.encode(bytes), "mimeType": "audio/pcm;rate=16000"}}});
-                socket.send(Message::text(message.to_string())).await?;
-            }
-            message = socket.next() => {
-                let data = match message {
-                    Some(Ok(Message::Text(text))) => text.as_bytes().to_vec(),
-                    Some(Ok(Message::Binary(data))) => data.to_vec(),
-                    Some(Ok(Message::Close(frame))) => break Err(anyhow::anyhow!(
-                        "Gemini закрыл разговор: {}",
-                        frame.map(|f| f.reason.to_string()).unwrap_or_default()
-                    )),
-                    Some(Ok(_)) => continue,
-                    Some(Err(e)) => break Err(e.into()),
-                    None => break Err(anyhow::anyhow!("соединение с Gemini оборвалось")),
-                };
-                let value: Value = serde_json::from_slice(&data)?;
-                if value.get("setupComplete").is_some() {
-                    ready = true;
-                    let greet = json!({"realtimeInput": {
-                        "text": "Greet me briefly and ask your first question."}});
-                    socket.send(Message::text(greet.to_string())).await?;
-                    continue;
-                }
-                let content = &value["serverContent"];
-                if content["interrupted"] == true {
-                    out(Output::Interrupted);
-                    flush(&mut learner, &mut tutor, &mut recorder, &mut out);
-                }
-                for (field, role, buffer) in [
-                    ("inputTranscription", "learner", &mut learner),
-                    ("outputTranscription", "tutor", &mut tutor),
-                ] {
-                    if let Some(text) = content[field]["text"].as_str() {
-                        if let (Some(r), "learner") = (&mut recorder, role) {
-                            r.learner_text();
-                        }
-                        buffer.push_str(text);
-                        out(Output::Line { role, text: buffer.clone(), done: false, clip: None });
-                    }
-                }
-                for part in content["modelTurn"]["parts"].as_array().into_iter().flatten() {
-                    if let Some(data) = part["inlineData"]["data"].as_str() {
-                        let bytes = STANDARD.decode(data)?;
-                        let speech: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
-                        if let Some(r) = &mut recorder {
-                            r.tutor_audio(&speech);
-                        }
-                        out(Output::Audio(speech));
-                    }
-                }
-                if content["turnComplete"] == true {
-                    flush(&mut learner, &mut tutor, &mut recorder, &mut out);
+    let mut handle: Option<String> = None;
+    let mut attempts = 0;
+    let mut pause = None;
+    let result = 'talk: loop {
+        let resumed = handle.is_some();
+        // Mic audio of a gap is dropped, not replayed late; stop is heard at once.
+        if let Some(pause) = pause.take() {
+            let sleep = tokio::time::sleep(pause);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = &mut stop => break 'talk Ok(()),
+                    _ = &mut sleep => break,
+                    Some(_) = mic.recv() => {}
                 }
             }
         }
+        let setup = setup_message(instruction, handle.as_deref());
+        let opening = open(key, &setup);
+        tokio::pin!(opening);
+        let opened = loop {
+            tokio::select! {
+                _ = &mut stop => break 'talk Ok(()),
+                socket = &mut opening => break socket,
+                Some(_) = mic.recv(), if resumed => {}
+            }
+        };
+        let mut socket = match opened {
+            Ok(socket) => socket,
+            Err(e) => {
+                if !may_resume(handle.as_deref(), attempts) {
+                    break Err(e);
+                }
+                attempts += 1;
+                pause = Some(resume_pause(attempts));
+                continue;
+            }
+        };
+        let mut ready = false;
+        let ended = loop {
+            tokio::select! {
+                _ = &mut stop => break Ended::Stopped,
+                Some(chunk) = mic.recv(), if ready => {
+                    let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+                    let message = json!({"realtimeInput": {"audio": {
+                        "data": STANDARD.encode(bytes), "mimeType": "audio/pcm;rate=16000"}}});
+                    if let Err(e) = socket.send(Message::text(message.to_string())).await {
+                        break Ended::Lost(e.into());
+                    }
+                    if let Some(r) = &mut recorder {
+                        r.mic(&chunk);
+                    }
+                }
+                message = socket.next() => {
+                    let data = match message {
+                        Some(Ok(Message::Text(text))) => text.as_bytes().to_vec(),
+                        Some(Ok(Message::Binary(data))) => data.to_vec(),
+                        Some(Ok(Message::Close(frame))) => break Ended::Lost(anyhow::anyhow!(
+                            "Gemini закрыл разговор: {}",
+                            frame.map(|f| f.reason.to_string()).unwrap_or_default()
+                        )),
+                        Some(Ok(_)) => continue,
+                        Some(Err(e)) => break Ended::Lost(e.into()),
+                        None => break Ended::Lost(anyhow::anyhow!("соединение с Gemini оборвалось")),
+                    };
+                    let value: Value = match serde_json::from_slice(&data) {
+                        Ok(value) => value,
+                        Err(e) => break 'talk Err(e.into()),
+                    };
+                    match notice(&value) {
+                        Some(Notice::Handle(new)) => {
+                            handle = Some(new);
+                            continue;
+                        }
+                        // Only worth a reconnect when there is a handle to continue from.
+                        Some(Notice::GoAway) if handle.is_some() => break Ended::Lost(
+                            anyhow::anyhow!("Gemini скоро закроет соединение")),
+                        Some(Notice::GoAway) => continue,
+                        None => {}
+                    }
+                    if value.get("setupComplete").is_some() {
+                        ready = true;
+                        // A resumed session already had its greeting.
+                        if !resumed {
+                            let greet = json!({"realtimeInput": {
+                                "text": "Greet me briefly and ask your first question."}});
+                            if let Err(e) = socket.send(Message::text(greet.to_string())).await {
+                                break Ended::Lost(e.into());
+                            }
+                        }
+                        continue;
+                    }
+                    let content = &value["serverContent"];
+                    if is_progress(content) {
+                        attempts = 0;
+                    }
+                    if content["interrupted"] == true {
+                        out(Output::Interrupted);
+                        flush(&mut learner, &mut tutor, &mut recorder, &mut out);
+                    }
+                    for (field, role, buffer) in [
+                        ("inputTranscription", "learner", &mut learner),
+                        ("outputTranscription", "tutor", &mut tutor),
+                    ] {
+                        if let Some(text) = content[field]["text"].as_str() {
+                            if let (Some(r), "learner") = (&mut recorder, role) {
+                                r.learner_text();
+                            }
+                            buffer.push_str(text);
+                            out(Output::Line { role, text: buffer.clone(), done: false, clip: None });
+                        }
+                    }
+                    for part in content["modelTurn"]["parts"].as_array().into_iter().flatten() {
+                        if let Some(data) = part["inlineData"]["data"].as_str() {
+                            let bytes = match STANDARD.decode(data) {
+                                Ok(bytes) => bytes,
+                                Err(e) => break 'talk Err(e.into()),
+                            };
+                            let speech: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+                            if let Some(r) = &mut recorder {
+                                r.tutor_audio(&speech);
+                            }
+                            out(Output::Audio(speech));
+                        }
+                    }
+                    if content["turnComplete"] == true {
+                        flush(&mut learner, &mut tutor, &mut recorder, &mut out);
+                    }
+                }
+            }
+        };
+        // Best effort: the session ends anyway when the connection is dropped.
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close(None)).await;
+        match ended {
+            Ended::Stopped => break Ok(()),
+            Ended::Lost(e) if may_resume(handle.as_deref(), attempts) => {
+                eprintln!("live session lost, resuming: {e:#}");
+                // The half-said turn must not merge into the next one.
+                out(Output::Interrupted);
+                flush(&mut learner, &mut tutor, &mut recorder, &mut out);
+                attempts += 1;
+                pause = Some(resume_pause(attempts));
+            }
+            Ended::Lost(e) => break Err(e),
+        }
     };
     flush(&mut learner, &mut tutor, &mut recorder, &mut out);
-    // Best effort: the session ends anyway when the connection is dropped.
-    let _ = socket.close(None).await;
     result
 }
 
@@ -1465,6 +1610,71 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn setup_enables_resumption_and_compression() {
+        let fresh = setup_message("be kind", None);
+        let setup = &fresh["setup"];
+        assert_eq!(setup["model"], LIVE_MODEL);
+        assert_eq!(setup["systemInstruction"]["parts"][0]["text"], "be kind");
+        assert_eq!(setup["sessionResumption"], json!({}));
+        assert_eq!(
+            setup["contextWindowCompression"],
+            json!({"slidingWindow": {}})
+        );
+        let resumed = setup_message("be kind", Some("h-1"));
+        assert_eq!(
+            resumed["setup"]["sessionResumption"],
+            json!({"handle": "h-1"})
+        );
+    }
+
+    #[test]
+    fn notice_reads_handles_and_go_away() {
+        let update = json!({"sessionResumptionUpdate": {"newHandle": "h-2", "resumable": true}});
+        assert_eq!(notice(&update), Some(Notice::Handle("h-2".into())));
+        let busy = json!({"sessionResumptionUpdate": {"newHandle": "h-3", "resumable": false}});
+        assert_eq!(notice(&busy), None);
+        let empty = json!({"sessionResumptionUpdate": {"newHandle": "", "resumable": true}});
+        assert_eq!(notice(&empty), None);
+        let bare = json!({"sessionResumptionUpdate": {}});
+        assert_eq!(notice(&bare), None);
+        assert_eq!(
+            notice(&json!({"goAway": {"timeLeft": "50s"}})),
+            Some(Notice::GoAway)
+        );
+        assert_eq!(notice(&json!({"serverContent": {}})), None);
+    }
+
+    #[test]
+    fn only_real_content_is_progress() {
+        assert!(is_progress(&json!({"turnComplete": true})));
+        assert!(is_progress(&json!({"inputTranscription": {"text": "hi"}})));
+        assert!(is_progress(&json!({"outputTranscription": {"text": "hi"}})));
+        assert!(is_progress(
+            &json!({"modelTurn": {"parts": [{"inlineData": {"data": "AA=="}}]}})
+        ));
+        assert!(!is_progress(&Value::Null));
+        assert!(!is_progress(&json!({})));
+        assert!(!is_progress(
+            &json!({"modelTurn": {"parts": [{"text": "x"}]}})
+        ));
+        assert!(!is_progress(&json!({"turnComplete": false})));
+    }
+
+    #[test]
+    fn pause_grows_with_each_attempt() {
+        assert!(resume_pause(1) > Duration::ZERO);
+        assert!(resume_pause(2) > resume_pause(1));
+    }
+
+    #[test]
+    fn resuming_needs_a_handle_and_a_budget() {
+        assert!(!may_resume(None, 0));
+        assert!(may_resume(Some("h"), 0));
+        assert!(may_resume(Some("h"), MAX_RESUMES - 1));
+        assert!(!may_resume(Some("h"), MAX_RESUMES));
+    }
 
     fn run(reply: &str, known: &[&str]) -> Vec<Suggestion> {
         select(parse(reply).unwrap(), known)
