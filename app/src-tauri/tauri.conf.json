@@ -4,14 +4,14 @@
   "version": "0.1.0",
   "identifier": "local.eng.cards",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm run fetch-ytdlp && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run fetch-ytdlp && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [{ "title": "Eng Cards", "width": 760, "height": 640 }],
+    "windows": [{ "title": "Eng Cards", "width": 760, "height": 640, "create": false }],
     "security": { "csp": null }
   },
-  "bundle": { "active": true, "macOS": { "signingIdentity": "-", "entitlements": "Entitlements.plist" }, "targets": ["app"], "icon": ["icons/icon.png", "icons/icon.icns"] }
+  "bundle": { "active": true, "externalBin": ["binaries/yt-dlp"], "macOS": { "signingIdentity": "-", "entitlements": "Entitlements.plist" }, "targets": ["app"], "icon": ["icons/icon.png", "icons/icon.icns"] }
 }

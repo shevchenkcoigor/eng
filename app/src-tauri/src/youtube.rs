@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-/// Where a GUI app looks for `yt-dlp` after `PATH`: it often lacks the Homebrew directories.
+/// Where a GUI app looks for `yt-dlp` after the bundled copy: `PATH` first, then the Homebrew
+/// directories, which a GUI app's `PATH` often lacks.
 const YT_DLP_PATHS: [&str; 3] = [
     "yt-dlp",
     "/opt/homebrew/bin/yt-dlp",
@@ -202,22 +203,40 @@ fn rank(file: &str) -> u8 {
     }
 }
 
-fn find_yt_dlp() -> Result<&'static str, String> {
-    static FOUND: OnceLock<&'static str> = OnceLock::new();
+/// Lookup order: the sidecar next to the executable, then `PATH`, then the Homebrew directories.
+fn yt_dlp_candidates(exe: Option<&Path>) -> Vec<PathBuf> {
+    let sidecar = exe.and_then(Path::parent).map(|dir| dir.join("yt-dlp"));
+    sidecar
+        .into_iter()
+        .chain(YT_DLP_PATHS.iter().map(PathBuf::from))
+        .collect()
+}
+
+/// The first candidate that `works`.
+fn pick_yt_dlp(candidates: &[PathBuf], works: impl Fn(&Path) -> bool) -> Option<&Path> {
+    candidates.iter().map(PathBuf::as_path).find(|p| works(p))
+}
+
+fn runs(program: &Path) -> bool {
+    Command::new(program)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn find_yt_dlp() -> Result<&'static Path, String> {
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
     if let Some(path) = FOUND.get() {
         return Ok(path);
     }
-    let path = YT_DLP_PATHS
-        .into_iter()
-        .find(|p| {
-            Command::new(p)
-                .arg("--version")
-                .output()
-                .is_ok_and(|o| o.status.success())
-        })
+    let candidates = yt_dlp_candidates(std::env::current_exe().ok().as_deref());
+    let path = pick_yt_dlp(&candidates, runs)
         .ok_or_else(|| {
-            "yt-dlp не найден: установите его командой `brew install yt-dlp`".to_owned()
-        })?;
+            "yt-dlp не найден: встроенная копия рядом с приложением отсутствует; \
+             в режиме разработки установите его командой `brew install yt-dlp`"
+                .to_owned()
+        })?
+        .to_path_buf();
     // Only a found path is cached: installing yt-dlp while the app runs still works.
     Ok(FOUND.get_or_init(|| path))
 }
@@ -318,6 +337,44 @@ pub fn subtitles(url: &str) -> Result<Vec<Cue>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidecar_comes_first_then_path_and_homebrew() {
+        let exe = Path::new("/App/Contents/MacOS/eng");
+        let list = yt_dlp_candidates(Some(exe));
+        assert_eq!(list[0], Path::new("/App/Contents/MacOS/yt-dlp"));
+        assert_eq!(&list[1..], YT_DLP_PATHS.map(PathBuf::from));
+        assert_eq!(yt_dlp_candidates(None).len(), YT_DLP_PATHS.len());
+    }
+
+    #[test]
+    fn sidecar_wins_over_other_candidates() {
+        let dir = std::env::temp_dir().join(format!("eng-ytdlp-{}", uuid::Uuid::new_v4()));
+        let other = dir.join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(dir.join("yt-dlp"), "").unwrap();
+        fs::write(other.join("yt-dlp"), "").unwrap();
+        let mut list = yt_dlp_candidates(Some(&dir.join("eng")));
+        list.push(other.join("yt-dlp"));
+        let found = pick_yt_dlp(&list, Path::is_file).map(Path::to_path_buf);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(found, Some(dir.join("yt-dlp")));
+    }
+
+    #[test]
+    fn missing_sidecar_falls_through() {
+        let dir = std::env::temp_dir().join(format!("eng-ytdlp-{}", uuid::Uuid::new_v4()));
+        let other = dir.join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("yt-dlp"), "").unwrap();
+        let sidecar = yt_dlp_candidates(Some(&dir.join("eng")))[0].clone();
+        let list = [sidecar, other.join("yt-dlp")];
+        let found = pick_yt_dlp(&list, Path::is_file).map(Path::to_path_buf);
+        let none = pick_yt_dlp(&list[..1], Path::is_file).is_none();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(found, Some(other.join("yt-dlp")));
+        assert!(none);
+    }
 
     #[test]
     fn ids_from_urls() {

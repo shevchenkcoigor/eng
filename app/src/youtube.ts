@@ -1,12 +1,14 @@
 /** Proof of concept for issue #28: the YouTube IFrame API inside the webview, with our own subtitles. */
 import { invoke } from "@tauri-apps/api/core";
 import { type Cue, cueAt } from "./cues";
+import { parseCaptionMessage } from "./youtube-captions";
 import { videoId } from "./youtube-id";
 
 /** The part of the IFrame API this screen uses. */
 interface Player {
   getCurrentTime(): number;
   seekTo(seconds: number, allowSeekAhead: boolean): void;
+  pauseVideo(): void;
   destroy(): void;
 }
 interface PlayerEvent { data: number }
@@ -33,6 +35,8 @@ const ERRORS: Record<number, string> = {
   153: "нет referrer/origin у запроса плеера",
 };
 const POLL_MS = 100;
+const FRAME_TIMEOUT_MS = 8_000;
+const FRAME_LABEL = "страница плеера: ";
 
 const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -45,6 +49,10 @@ let playing = false;
 let loadToken = 0;
 let started = false;
 let ready = false;
+let frameAlive = false;
+let frameTimer: number | null = null;
+let pageCue = "";
+let onMessage: ((event: MessageEvent) => void) | null = null;
 
 const API_URL = "https://www.youtube.com/iframe_api";
 const API_TIMEOUT_MS = 10_000;
@@ -79,6 +87,45 @@ function loadApi(): Promise<YtApi> {
     };
   });
   return apiPromise;
+}
+
+function setFrame(text: string): void {
+  el("yt-frame").textContent = FRAME_LABEL + text;
+}
+
+function stopFrameTimer(): void {
+  if (frameTimer !== null) window.clearTimeout(frameTimer);
+  frameTimer = null;
+}
+
+/** Listens for the script injected into the player frame; stale loads are ignored by the token. */
+function listenToFrame(token: number): void {
+  onMessage = (event) => {
+    if (token !== loadToken) return;
+    const message = parseCaptionMessage(event);
+    if (message === null) return;
+    if (message.kind === "ready") {
+      frameAlive = true;
+      stopFrameTimer();
+      setFrame("скрипт во фрейме работает");
+      return;
+    }
+    pageCue = message.text;
+    el("yt-page-cue").textContent = message.text;
+  };
+  window.addEventListener("message", onMessage);
+}
+
+function stopListening(): void {
+  if (onMessage !== null) window.removeEventListener("message", onMessage);
+  onMessage = null;
+  stopFrameTimer();
+}
+
+function pauseAndShow(): void {
+  if (!ready || player === null) return;
+  player.pauseVideo();
+  el("yt-paused-cue").textContent = pageCue === "" ? "на паузе реплики нет" : `на паузе: ${pageCue}`;
 }
 
 function setNote(text: string): void {
@@ -136,6 +183,8 @@ async function load(): Promise<void> {
   const token = ++loadToken;
   el("yt-state").textContent = "состояние: загрузка API…";
   setNote("");
+  setFrame("ожидание…");
+  listenToFrame(token);
   loadSubtitles(url, token);
   let yt: YtApi;
   try {
@@ -155,6 +204,12 @@ async function load(): Promise<void> {
       onReady: () => {
         if (token !== loadToken) return;
         ready = true;
+        stopFrameTimer();
+        frameTimer = window.setTimeout(() => {
+          if (token === loadToken && !frameAlive) {
+            setFrame("скрипт во фрейме не отвечает (внедрение не сработало)");
+          }
+        }, FRAME_TIMEOUT_MS);
         el("yt-state").textContent = "состояние: не начато";
         setNote("Плеер создан и готов: встраивание в Tauri работает, пока ошибок нет.");
       },
@@ -193,6 +248,9 @@ function loadSubtitles(url: string, token: number): void {
 function reset(): void {
   playing = false;
   ready = false;
+  frameAlive = false;
+  pageCue = "";
+  stopListening();
   syncTimer();
   player?.destroy();
   player = null;
@@ -204,6 +262,9 @@ function reset(): void {
   el("yt-subs").textContent = "";
   el("yt-state").textContent = "";
   el("yt-note").textContent = "";
+  el("yt-frame").textContent = "";
+  el("yt-page-cue").textContent = "";
+  el("yt-paused-cue").textContent = "";
 }
 
 /** Leaves the screen: invalidates pending loads, stops polling, destroys the player and clears the texts. */
@@ -217,5 +278,6 @@ export function initYoutube(): void {
   if (started) return;
   started = true;
   el("yt-load").onclick = () => { load().catch((error: unknown) => setNote(String(error))); };
+  el("yt-pause").onclick = pauseAndShow;
   el<HTMLInputElement>("yt-url").onkeydown = (e) => { if (e.key === "Enter") el("yt-load").click(); };
 }

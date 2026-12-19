@@ -15,7 +15,7 @@ mod youtube;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use tauri::{AppHandle, Manager, State, ipc::Channel, ipc::Response};
+use tauri::{AppHandle, Manager, State, WebviewWindowBuilder, ipc::Channel, ipc::Response};
 use tokio::sync::oneshot;
 
 use analysis::SuggestionsState;
@@ -23,6 +23,9 @@ use db::{Db, Imported, Item, OpenError, Queue, TextFull, TextSummary};
 use gemini::{Profile, Translation, WordCard};
 use talk::TalkEvent;
 use tts::Tts;
+
+/// Plain JavaScript injected into every frame; it acts only inside a YouTube embed.
+const YT_CAPTIONS_JS: &str = include_str!("yt_captions.js");
 
 struct App {
     /// Stops the running conversation.
@@ -276,6 +279,12 @@ fn main() {
                 running: analysis::Running::default(),
             });
             analysis::resume(app.handle());
+            // Built in code (config has `create: false`) to add a script that also runs in
+            // the cross-origin YouTube iframe.
+            let config = app.config().app.windows[0].clone();
+            WebviewWindowBuilder::from_config(app.handle(), &config)?
+                .initialization_script_for_all_frames(YT_CAPTIONS_JS)
+                .build()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -59,8 +59,8 @@ jobs:
           workspaces: app/src-tauri
           shared-key: rust-build # dev and release profiles in one cache
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Tauri embeds app/dist at compile time.
-      - run: npm ci && npm run build
+      # Tauri embeds app/dist at compile time, and tauri-build fails when the yt-dlp sidecar file is missing.
+      - run: npm ci && npm run build && npm run fetch-ytdlp
         working-directory: app
       - name: cargo clippy
         working-directory: app/src-tauri

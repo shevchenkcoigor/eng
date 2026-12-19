@@ -18,7 +18,7 @@ cd app/src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnin
 cd app && npm run fix                  # automatic fixes: cargo clippy --fix and cargo fmt
 ```
 
-Tauri embeds `app/dist/` at compile time: in a fresh worktree run `npm ci && npm run build` in `app` before `cargo clippy` or `cargo test`.
+Tauri embeds `app/dist/` at compile time: in a fresh worktree run `npm ci && npm run build && npm run fetch-ytdlp` in `app` before `cargo clippy` or `cargo test`. `fetch-ytdlp` downloads the pinned yt-dlp sidecar (`app/src-tauri/yt-dlp.pin.json`: version and sha256, checked against the release's `SHA2-256SUMS`) into the gitignored `app/src-tauri/binaries/`; `tauri-build` fails without it. `tauri dev` and `tauri build` run it themselves. To update yt-dlp, change the version and sha256 in the pin file.
 
 `.githooks/pre-commit` only checks `cargo fmt` for staged Rust files and runs `gitleaks` on the staged changes (skipped if not installed; `brew install gitleaks`), and changes nothing; `.githooks/pre-push` blocks pushes to `main`. Enable once per clone: `git config core.hooksPath .githooks`. CI (`.github/workflows/`) runs the full set on every pull request, so run the checks locally only for faster feedback.
 
