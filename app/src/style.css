@@ -1,5 +1,6 @@
 :root { color-scheme: light dark; font: 16px/1.5 -apple-system, sans-serif; }
 body { margin: 0 auto; max-width: 640px; padding: 16px; }
+body:has(#youtube:not([hidden])) { max-width: none; }
 header, nav, #ratings { display: flex; gap: 8px; flex-wrap: wrap; }
 nav { margin-right: auto; }
 button, select, textarea { font: inherit; }
@@ -47,10 +48,18 @@ li span { margin-right: auto; }
 .seen { opacity: 0.6; }
 #yt-url { width: 60%; }
 #yt-player { margin: 8px 0; }
-#yt-player iframe { width: 100%; max-width: 640px; aspect-ratio: 16 / 9; border: 0; }
-#yt-state, #yt-subs, #yt-frame { opacity: 0.7; margin: 4px 0; }
+#yt-player iframe { display: block; width: 100%; aspect-ratio: 16 / 9; border: 0; }
+#yt-state, #yt-subs { opacity: 0.7; margin: 4px 0; }
 #yt-cue { min-height: 1.5em; font-size: 18px; font-weight: 600; }
-#yt-transcript { max-height: 240px; overflow-y: auto; margin: 8px 0; padding: 0; list-style: none; }
+#yt-stage { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 12px; margin: 8px 0; align-items: stretch; }
+#yt-player-box { min-width: 0; }
+#yt-player-box #yt-player { margin: 0; }
+#yt-transcript-box { position: relative; min-height: 0; }
+#yt-transcript { position: absolute; inset: 0; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+@media (max-width: 600px) {
+  #yt-stage { grid-template-columns: minmax(0, 1fr); }
+  #yt-transcript-box { height: 240px; }
+}
 #yt-transcript li { padding: 2px 6px; cursor: pointer; border-radius: 4px; }
 #yt-transcript li.current { background: rgba(128, 128, 128, 0.3); font-weight: 600; }
 #yt-page-cue, #yt-paused-cue { min-height: 1.5em; font-size: 18px; font-weight: 600; }

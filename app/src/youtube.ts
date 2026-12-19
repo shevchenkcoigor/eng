@@ -35,8 +35,6 @@ const ERRORS: Record<number, string> = {
   153: "нет referrer/origin у запроса плеера",
 };
 const POLL_MS = 100;
-const FRAME_TIMEOUT_MS = 8_000;
-const FRAME_LABEL = "страница плеера: ";
 
 const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -49,8 +47,6 @@ let playing = false;
 let loadToken = 0;
 let started = false;
 let ready = false;
-let frameAlive = false;
-let frameTimer: number | null = null;
 let pageCue = "";
 let onMessage: ((event: MessageEvent) => void) | null = null;
 
@@ -89,27 +85,13 @@ function loadApi(): Promise<YtApi> {
   return apiPromise;
 }
 
-function setFrame(text: string): void {
-  el("yt-frame").textContent = FRAME_LABEL + text;
-}
-
-function stopFrameTimer(): void {
-  if (frameTimer !== null) window.clearTimeout(frameTimer);
-  frameTimer = null;
-}
-
 /** Listens for the script injected into the player frame; stale loads are ignored by the token. */
 function listenToFrame(token: number): void {
   onMessage = (event) => {
     if (token !== loadToken) return;
     const message = parseCaptionMessage(event);
     if (message === null) return;
-    if (message.kind === "ready") {
-      frameAlive = true;
-      stopFrameTimer();
-      setFrame("скрипт во фрейме работает");
-      return;
-    }
+    if (message.kind === "ready") return;
     pageCue = message.text;
     el("yt-page-cue").textContent = message.text;
   };
@@ -119,7 +101,6 @@ function listenToFrame(token: number): void {
 function stopListening(): void {
   if (onMessage !== null) window.removeEventListener("message", onMessage);
   onMessage = null;
-  stopFrameTimer();
 }
 
 function pauseAndShow(): void {
@@ -183,7 +164,6 @@ async function load(): Promise<void> {
   const token = ++loadToken;
   el("yt-state").textContent = "состояние: загрузка API…";
   setNote("");
-  setFrame("ожидание…");
   listenToFrame(token);
   loadSubtitles(url, token);
   let yt: YtApi;
@@ -204,12 +184,6 @@ async function load(): Promise<void> {
       onReady: () => {
         if (token !== loadToken) return;
         ready = true;
-        stopFrameTimer();
-        frameTimer = window.setTimeout(() => {
-          if (token === loadToken && !frameAlive) {
-            setFrame("скрипт во фрейме не отвечает (внедрение не сработало)");
-          }
-        }, FRAME_TIMEOUT_MS);
         el("yt-state").textContent = "состояние: не начато";
         setNote("Плеер создан и готов: встраивание в Tauri работает, пока ошибок нет.");
       },
@@ -248,7 +222,6 @@ function loadSubtitles(url: string, token: number): void {
 function reset(): void {
   playing = false;
   ready = false;
-  frameAlive = false;
   pageCue = "";
   stopListening();
   syncTimer();
@@ -262,7 +235,6 @@ function reset(): void {
   el("yt-subs").textContent = "";
   el("yt-state").textContent = "";
   el("yt-note").textContent = "";
-  el("yt-frame").textContent = "";
   el("yt-page-cue").textContent = "";
   el("yt-paused-cue").textContent = "";
 }
