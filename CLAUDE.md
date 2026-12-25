@@ -54,8 +54,8 @@ YouTube proof of concept (#28, #94): the main window is built in code in `main.r
   1. Run `cd app && npm run fix`, read what it changed, check, then commit in the worktree branch.
   2. `git push -u origin HEAD`.
   3. `gh pr create` into `main`; the body has `Closes #N`.
-  4. Enable auto-merge (`gh pr merge --auto --merge`); `main` takes pull requests through a merge queue, so this only queues the PR: wait for `MERGED`. The required check is `CI gate` (it needs `Checks`, which includes the macOS build). Never merge a red pull request, bypass a check or change the protection to get around one. A failed check is fixed in the same worktree and pushed again.
-  5. After the pull request shows `MERGED`: update local `main`, remove the worktree and the local branch.
+  4. Enable auto-merge (`gh pr merge --auto`); `main` takes pull requests through a merge queue (squash only, linear history, signed commits), so this only queues the PR: wait for `MERGED`. The required check is `CI gate` (it needs `Checks`, which includes the macOS build). Never merge a red pull request, bypass a check or change the protection to get around one. A failed check is fixed in the same worktree and pushed again.
+  5. After the pull request shows `MERGED`: update local `main`, remove the worktree and the local branch (`git branch -D`: after a squash `-d` sees the branch as unmerged).
 - CI: `build.yml` runs `checks.yml` (Lint, Frontend, Rust on macOS, Dependency audit, Secrets: gitleaks over the full history; the Rust job also builds the app when called with `bundle: true`), then `CI gate`, the one check that must pass. A new job is added to the `needs` of `CI gate`. `checks.yml` is a reusable workflow, so a release workflow can call it later.
 - Dependabot (`.github/dependabot.yml`) opens weekly grouped updates for npm, cargo and GitHub Actions.
 - After committing a code change, rebuild and reopen the app from the worktree: `cd app && npm run tauri -- build --bundles app`, then `open -n "app/src-tauri/target/release/bundle/macos/Eng Cards.app"`.
